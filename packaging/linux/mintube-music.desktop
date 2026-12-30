@@ -1,0 +1,11 @@
+[Desktop Entry]
+Type=Application
+Name=MinTube Music
+GenericName=Music Player
+Comment=Minimal borderless dark pure-Rust YouTube Music player (zero yt-dlp)
+Exec=mintube-music
+Icon=mintube-music
+Terminal=false
+Categories=AudioVideo;Audio;Music;Player;
+StartupWMClass=mintube-music
+Keywords=music;youtube;ytm;terminal;tui;audio;

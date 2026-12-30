@@ -1,0 +1,36 @@
+{
+    "version": "1.0.0",
+    "description": "Standalone pure-Rust YouTube Music desktop player with borderless dark chrome, Sixel art, and synced lyrics",
+    "homepage": "https://github.com/droopy-snoot/mintube-music",
+    "license": "MIT",
+    "notes": [
+        "Run 'powershell -NoProfile -ExecutionPolicy Bypass -File \"$dir\\install.ps1\" -InstallDir \"$dir\"' once to register the Windows Terminal dark profile and Start Menu shortcut.",
+        "Windows 11 with Windows Terminal (wt.exe) is required. No yt-dlp or Python needed."
+    ],
+    "architecture": {
+        "64bit": {
+            "url": "https://github.com/droopy-snoot/mintube-music/releases/download/v1.0.0/mintube-music-v1.0.0-x86_64-windows.zip",
+            "hash": "0000000000000000000000000000000000000000000000000000000000000000"
+        }
+    },
+    "bin": "mintube-music.exe",
+    "shortcuts": [
+        [
+            "mintube-music.exe",
+            "MinTube Music",
+            "",
+            "mintube.ico"
+        ]
+    ],
+    "checkver": "github",
+    "autoupdate": {
+        "architecture": {
+            "64bit": {
+                "url": "https://github.com/droopy-snoot/mintube-music/releases/download/v$version/mintube-music-v$version-x86_64-windows.zip",
+                "hash": {
+                    "url": "https://github.com/droopy-snoot/mintube-music/releases/download/v$version/SHA256SUMS.txt"
+                }
+            }
+        }
+    }
+}

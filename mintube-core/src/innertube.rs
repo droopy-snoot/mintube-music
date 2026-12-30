@@ -1,0 +1,1380 @@
+use std::collections::HashMap;
+use std::fs;
+use std::io::{Read, Write};
+use std::path::PathBuf;
+use std::time::{Instant, SystemTime, UNIX_EPOCH};
+
+use serde::{Deserialize, Serialize};
+use serde_json::{json, Value};
+
+pub use crate::auth::load_cookie_header;
+
+pub const ORIGIN_YTM: &str = "https://music.youtube.com";
+const ORIGIN_YT: &str = "https://www.youtube.com";
+const PLAYER_URL_YT: &str = "https://www.youtube.com/youtubei/v1/player?prettyPrint=false";
+const PLAYER_URL_YTM: &str = "https://music.youtube.com/youtubei/v1/player?prettyPrint=false";
+const SEARCH_URL_YTM: &str = "https://music.youtube.com/youtubei/v1/search?prettyPrint=false";
+const BROWSE_URL_YTM: &str = "https://music.youtube.com/youtubei/v1/browse?prettyPrint=false";
+const NEXT_URL_YTM: &str = "https://music.youtube.com/youtubei/v1/next?prettyPrint=false";
+const PROBE_BYTES: usize = 16 * 1024;
+const URL_SAFETY_MARGIN_SECS: i64 = 300;
+const COOLDOWN_SECS: i64 = 300;
+
+#[derive(Debug, Clone, Copy)]
+pub struct ClientProfile {
+    pub key: &'static str,
+    pub name: &'static str,
+    pub client_id: &'static str,
+    pub version: &'static str,
+    pub user_agent: &'static str,
+    pub device_make: &'static str,
+    pub device_model: &'static str,
+    pub os_name: &'static str,
+    pub os_version: &'static str,
+    pub use_ytm_host: bool,
+    pub send_auth: bool,
+}
+
+// shortcut: client versions pinned here; promote to disk config if YouTube rotates them.
+pub const CLIENTS: &[ClientProfile] = &[
+    ClientProfile {
+        key: "visionos",
+        name: "VISIONOS",
+        client_id: "101",
+        version: "1.02",
+        user_agent: "Mozilla/5.0 (Macintosh; Intel Mac OS X 15_7_3) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/26.0 Safari/605.1.15",
+        device_make: "Apple",
+        device_model: "RealityDevice17,1",
+        os_name: "visionOS",
+        os_version: "26.5.23O471",
+        use_ytm_host: false,
+        send_auth: false,
+    },
+    ClientProfile {
+        key: "tv_embedded",
+        name: "TVHTML5_SIMPLY_EMBEDDED_PLAYER",
+        client_id: "85",
+        version: "2.0",
+        user_agent: "Mozilla/5.0 (SMART-TV; Linux; Tizen 5.0) AppleWebKit/538.1 (KHTML, like Gecko) Version/5.0 NativeTV Check",
+        device_make: "",
+        device_model: "",
+        os_name: "",
+        os_version: "",
+        use_ytm_host: false,
+        send_auth: false,
+    },
+    ClientProfile {
+        key: "android_vr",
+        name: "ANDROID_VR",
+        client_id: "28",
+        version: "1.60.19",
+        user_agent: "com.google.android.apps.youtube.vr.oculus/1.60.19 (Linux; U; Android 12L; eureka-user Build/SQ3A.220605.009.A1) gzip",
+        device_make: "Oculus",
+        device_model: "Quest 3",
+        os_name: "Android",
+        os_version: "12L",
+        use_ytm_host: false,
+        send_auth: false,
+    },
+    ClientProfile {
+        key: "web_remix",
+        name: "WEB_REMIX",
+        client_id: "67",
+        version: "1.20261201.01.00",
+        user_agent: "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/149.0.0.0 Safari/537.36",
+        device_make: "",
+        device_model: "",
+        os_name: "",
+        os_version: "",
+        use_ytm_host: true,
+        send_auth: true,
+    },
+];
+
+#[derive(Debug, Clone)]
+pub struct Track {
+    pub id: String,
+    pub title: String,
+    pub artist: String,
+    pub duration: String,
+    pub thumb_url: Option<String>,
+    pub local_path: Option<PathBuf>,
+}
+
+#[derive(Debug, Clone)]
+pub struct Collection {
+    pub browse_id: String,
+    pub title: String,
+    pub subtitle: String,
+    pub thumb_url: Option<String>,
+}
+
+#[derive(Debug, Clone)]
+pub enum ListRow {
+    Track(Track),
+    Collection(Collection),
+}
+
+impl ListRow {
+    pub fn title(&self) -> &str {
+        match self {
+            Self::Track(t) => &t.title,
+            Self::Collection(c) => &c.title,
+        }
+    }
+    pub fn subtitle(&self) -> &str {
+        match self {
+            Self::Track(t) => &t.artist,
+            Self::Collection(c) => &c.subtitle,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct CachedUrl {
+    pub url: String,
+    pub user_agent: String,
+    pub client: String,
+    pub itag: i64,
+    pub mime: String,
+    pub content_length: Option<u64>,
+    pub expire_unix: i64,
+}
+
+#[derive(Debug, Default, Serialize, Deserialize)]
+struct ClientHealth {
+    ok: u32,
+    fail: u32,
+    cooldown_until: i64,
+}
+
+#[derive(Debug, Default, Serialize, Deserialize)]
+pub struct ResolverCache {
+    pub visitor_data: Option<String>,
+    pub urls: HashMap<String, CachedUrl>,
+    #[serde(default)]
+    health: HashMap<String, ClientHealth>,
+}
+
+pub fn make_agent() -> crate::http::Client {
+    crate::http::Client::new()
+}
+
+pub fn cache_path() -> PathBuf {
+    #[cfg(windows)]
+    let base = std::env::var_os("LOCALAPPDATA")
+        .map(PathBuf::from)
+        .unwrap_or_else(std::env::temp_dir);
+    #[cfg(not(windows))]
+    let base = std::env::var_os("XDG_CACHE_HOME")
+        .map(PathBuf::from)
+        .or_else(|| std::env::var_os("HOME").map(|h| PathBuf::from(h).join(".cache")))
+        .unwrap_or_else(std::env::temp_dir);
+    base.join("mintube-core").join("cache.json")
+}
+
+pub fn download_dir() -> PathBuf {
+    #[cfg(windows)]
+    let home = std::env::var_os("USERPROFILE").map(PathBuf::from);
+    #[cfg(not(windows))]
+    let home = std::env::var_os("HOME").map(PathBuf::from);
+    home.unwrap_or_else(std::env::temp_dir)
+        .join("Music")
+        .join("mintube")
+}
+
+pub fn load_volume_pct() -> u32 {
+    let p = cache_path().with_file_name("volume");
+    fs::read_to_string(p)
+        .ok()
+        .and_then(|s| s.trim().parse::<u32>().ok())
+        .map(|v| v.min(100))
+        .unwrap_or(75)
+}
+
+pub fn save_volume_pct(pct: u32) {
+    let p = cache_path().with_file_name("volume");
+    if let Some(dir) = p.parent() {
+        let _ = fs::create_dir_all(dir);
+    }
+    let _ = fs::write(p, pct.min(100).to_string());
+}
+
+pub fn load_cache() -> ResolverCache {
+    fs::read_to_string(cache_path())
+        .ok()
+        .and_then(|s| serde_json::from_str(&s).ok())
+        .unwrap_or_default()
+}
+
+pub fn save_cache(cache: &ResolverCache) {
+    let p = cache_path();
+    if let Some(dir) = p.parent() {
+        let _ = fs::create_dir_all(dir);
+    }
+    let tmp = p.with_extension("json.tmp");
+    if let Ok(json) = serde_json::to_string(cache) {
+        if fs::write(&tmp, json).is_ok() {
+            let _ = fs::rename(&tmp, &p);
+        }
+    }
+}
+
+#[cfg(test)]
+pub fn extract_sapisid(cookie_header: &str) -> Option<&str> {
+    crate::auth::get_cookie_value(cookie_header, "SAPISID")
+}
+
+#[cfg(test)]
+pub fn make_sapisidhash(sapisid: &str, origin: &str, now_secs: u64) -> String {
+    crate::auth::make_sapisidhash(sapisid, origin, now_secs)
+}
+
+pub fn now_unix_i64() -> i64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_secs() as i64)
+        .unwrap_or(0)
+}
+
+pub fn parse_expire_param(url: &str) -> Option<i64> {
+    url.split_once('?')?
+        .1
+        .split('&')
+        .find_map(|pair| pair.strip_prefix("expire=")?.parse::<i64>().ok())
+}
+
+pub fn extract_visitor_data_from_html(html: &str) -> Option<String> {
+    let marker = "\"VISITOR_DATA\":\"";
+    let start = html.find(marker)? + marker.len();
+    let end = html[start..].find('"')?;
+    let val = &html[start..start + end];
+    (!val.is_empty()).then(|| val.to_owned())
+}
+
+pub fn ensure_visitor_data(
+    agent: &crate::http::Client,
+    cache: &mut ResolverCache,
+    cookie: Option<&str>,
+) -> bool {
+    if cache.visitor_data.is_some() {
+        return true;
+    }
+    let mut req = agent
+        .get(ORIGIN_YTM)
+        .set("User-Agent", CLIENTS[3].user_agent)
+        .set("Accept-Language", "en-US,en;q=0.9");
+    if let Some(c) = cookie {
+        req = req.set("Cookie", c);
+    }
+    if let Ok(resp) = req.call() {
+        if let Some(c) = cookie {
+            let _ = crate::auth::persist_set_cookies(c, &resp.set_cookies());
+        }
+        if let Ok(body) = resp.into_string() {
+            if let Some(vd) = extract_visitor_data_from_html(&body) {
+                cache.visitor_data = Some(vd);
+                save_cache(cache);
+                return true;
+            }
+        }
+    }
+    false
+}
+
+fn build_client_json(profile: ClientProfile, visitor_data: Option<&str>) -> Value {
+    let mut client = json!({
+        "clientName": profile.name,
+        "clientVersion": profile.version,
+        "hl": "en",
+        "gl": "US",
+    });
+    if !profile.device_make.is_empty() {
+        client["deviceMake"] = json!(profile.device_make);
+        client["deviceModel"] = json!(profile.device_model);
+        client["osName"] = json!(profile.os_name);
+        client["osVersion"] = json!(profile.os_version);
+    }
+    if let Some(vd) = visitor_data {
+        client["visitorData"] = json!(vd);
+    }
+    json!({ "client": client })
+}
+
+fn pick_best_pure_rust_audio(resp: &Value) -> Option<(i64, String, Option<u64>, Option<String>)> {
+    let formats = resp.get("streamingData")?.get("adaptiveFormats")?.as_array()?;
+    let mut best: Option<(i32, i64, String, Option<u64>, Option<String>)> = None;
+    for f in formats {
+        let mime = f.get("mimeType").and_then(Value::as_str).unwrap_or("");
+        if !mime.starts_with("audio/") {
+            continue;
+        }
+        let itag = f.get("itag").and_then(Value::as_i64).unwrap_or(0);
+        let url = f.get("url").and_then(Value::as_str).map(str::to_owned);
+        let bitrate = f.get("bitrate").and_then(Value::as_i64).unwrap_or(0) as i32;
+        let content_len = f
+            .get("contentLength")
+            .and_then(Value::as_str)
+            .and_then(|s| s.parse::<u64>().ok());
+        // Prefer m4a/AAC (itag 140/139) so symphonia decodes in 100% pure Rust without libopus.
+        let is_aac = mime.contains("audio/mp4");
+        let rank = match (url.is_some(), is_aac, itag) {
+            (true, true, 140) => 2_000_000 + bitrate,
+            (true, true, _) => 1_500_000 + bitrate,
+            (true, false, 251) => 1_000_000 + bitrate,
+            (true, false, _) => 500_000 + bitrate,
+            (false, _, _) => bitrate,
+        };
+        if best.as_ref().map(|b| rank > b.0).unwrap_or(true) {
+            best = Some((rank, itag, mime.to_owned(), content_len, url));
+        }
+    }
+    best.map(|(_, itag, mime, len, url)| (itag, mime, len, url))
+}
+
+pub struct ResolveResult {
+    pub entry: CachedUrl,
+    pub api_ms: u128,
+    pub from_cache: bool,
+}
+
+pub struct ProbeOutcome {
+    pub client: &'static str,
+    pub status: String,
+    pub api_ms: u128,
+    pub itag: i64,
+    pub has_url: bool,
+    pub http_code: u16,
+    pub probe_bytes: usize,
+    pub range_ms: u128,
+    pub cached: Option<CachedUrl>,
+}
+
+pub fn probe_client(
+    agent: &crate::http::Client,
+    profile: ClientProfile,
+    video_id: &str,
+    visitor_data: Option<&str>,
+    cookie: Option<&str>,
+    verify_range: bool,
+) -> ProbeOutcome {
+    let endpoint = if profile.use_ytm_host { PLAYER_URL_YTM } else { PLAYER_URL_YT };
+    let origin = if profile.use_ytm_host { ORIGIN_YTM } else { ORIGIN_YT };
+    let payload = json!({
+        "videoId": video_id,
+        "context": build_client_json(profile, visitor_data),
+        "contentCheckOk": true,
+        "racyCheckOk": true,
+    });
+    let mut req = agent
+        .post(endpoint)
+        .set("User-Agent", profile.user_agent)
+        .set("X-YouTube-Client-Name", profile.client_id)
+        .set("X-YouTube-Client-Version", profile.version)
+        .set("Origin", origin)
+        .set("Content-Type", "application/json");
+    if let Some(vd) = visitor_data {
+        req = req.set("X-Goog-Visitor-Id", vd);
+    }
+    if profile.send_auth {
+        if let Some(c) = cookie {
+            req = req
+                .set("Cookie", c)
+                .set("X-Origin", origin)
+                .set("Referer", &format!("{origin}/"))
+                .set("X-Goog-AuthUser", "0");
+            if let Some(auth) = crate::auth::build_auth_header(c, origin, now_unix_i64().max(0) as u64) {
+                req = req.set("Authorization", &auth);
+            }
+        }
+    }
+
+    let t0 = Instant::now();
+    let resp_json: Value = match req.send_json(payload) {
+        Ok(r) => {
+            if profile.send_auth {
+                if let Some(c) = cookie {
+                    let _ = crate::auth::persist_set_cookies(c, &r.set_cookies());
+                }
+            }
+            match r.into_json() {
+            Ok(v) => v,
+            Err(e) => {
+                return ProbeOutcome {
+                    client: profile.key,
+                    status: format!("JSON_ERR:{e}"),
+                    api_ms: t0.elapsed().as_millis(),
+                    itag: 0,
+                    has_url: false,
+                    http_code: 0,
+                    probe_bytes: 0,
+                    range_ms: 0,
+                    cached: None,
+                };
+            }
+        }
+        },
+        Err(e) => {
+            return ProbeOutcome {
+                client: profile.key,
+                status: format!("HTTP_ERR:{e}"),
+                api_ms: t0.elapsed().as_millis(),
+                itag: 0,
+                has_url: false,
+                http_code: 0,
+                probe_bytes: 0,
+                range_ms: 0,
+                cached: None,
+            };
+        }
+    };
+    let api_ms = t0.elapsed().as_millis();
+    let status = resp_json
+        .get("playabilityStatus")
+        .and_then(|p| p.get("status"))
+        .and_then(Value::as_str)
+        .unwrap_or("UNKNOWN")
+        .to_owned();
+
+    let Some((itag, mime, content_len, url_opt)) = pick_best_pure_rust_audio(&resp_json) else {
+        return ProbeOutcome {
+            client: profile.key,
+            status,
+            api_ms,
+            itag: 0,
+            has_url: false,
+            http_code: 0,
+            probe_bytes: 0,
+            range_ms: 0,
+            cached: None,
+        };
+    };
+    let Some(url) = url_opt else {
+        return ProbeOutcome {
+            client: profile.key,
+            status,
+            api_ms,
+            itag,
+            has_url: false,
+            http_code: 0,
+            probe_bytes: 0,
+            range_ms: 0,
+            cached: None,
+        };
+    };
+
+    let (http_code, probe_bytes, range_ms) = if verify_range {
+        let t1 = Instant::now();
+        let (code, got) = match agent
+            .get(&url)
+            .set("User-Agent", profile.user_agent)
+            .set("Range", &format!("bytes=0-{}", PROBE_BYTES - 1))
+            .call()
+        {
+            Ok(r) => {
+                let code = r.status();
+                let mut buf = vec![0u8; PROBE_BYTES];
+                let mut total = 0usize;
+                let mut reader = r.into_reader();
+                while total < PROBE_BYTES {
+                    match reader.read(&mut buf[total..]) {
+                        Ok(0) => break,
+                        Ok(n) => total += n,
+                        Err(_) => break,
+                    }
+                }
+                (code, total)
+            }
+            Err(_) => (0, 0),
+        };
+        (code, got, t1.elapsed().as_millis())
+    } else {
+        (206, 0, 0)
+    };
+
+    let cached = (http_code == 200 || http_code == 206).then(|| CachedUrl {
+        expire_unix: parse_expire_param(&url).unwrap_or_else(|| now_unix_i64() + 3600),
+        url,
+        user_agent: profile.user_agent.to_owned(),
+        client: profile.key.to_owned(),
+        itag,
+        mime,
+        content_length: content_len,
+    });
+    ProbeOutcome {
+        client: profile.key,
+        status,
+        api_ms,
+        itag,
+        has_url: true,
+        http_code,
+        probe_bytes,
+        range_ms,
+        cached,
+    }
+}
+
+pub fn resolve_track(
+    agent: &crate::http::Client,
+    cache: &mut ResolverCache,
+    video_id: &str,
+    cookie: Option<&str>,
+) -> Result<ResolveResult, String> {
+    let now = now_unix_i64();
+    if let Some(entry) = cache.urls.get(video_id) {
+        if entry.expire_unix - URL_SAFETY_MARGIN_SECS > now {
+            return Ok(ResolveResult {
+                entry: entry.clone(),
+                api_ms: 0,
+                from_cache: true,
+            });
+        }
+    }
+    ensure_visitor_data(agent, cache, cookie);
+
+    let mut last_status = String::new();
+    for profile in CLIENTS {
+        let on_cooldown = cache
+            .health
+            .get(profile.key)
+            .map(|h| h.cooldown_until > now)
+            .unwrap_or(false);
+        if on_cooldown {
+            continue;
+        }
+        let res = probe_client(agent, *profile, video_id, cache.visitor_data.as_deref(), cookie, false);
+        let h = cache.health.entry(profile.key.to_owned()).or_default();
+        if let Some(entry) = res.cached {
+            h.ok = h.ok.saturating_add(1);
+            h.cooldown_until = 0;
+            cache.urls.insert(video_id.to_owned(), entry.clone());
+            save_cache(cache);
+            return Ok(ResolveResult {
+                entry,
+                api_ms: res.api_ms,
+                from_cache: false,
+            });
+        }
+        h.fail = h.fail.saturating_add(1);
+        if h.fail >= 2 {
+            h.cooldown_until = now + COOLDOWN_SECS;
+        }
+        last_status = format!("{}:{}", profile.key, res.status);
+    }
+    Err(format!("No direct stream ({last_status})"))
+}
+
+pub fn download_track(track: &Track, cookie: Option<&str>) -> Result<PathBuf, String> {
+    let agent = make_agent();
+    let mut cache = load_cache();
+    let res = resolve_track(&agent, &mut cache, &track.id, cookie)?;
+    let dir = download_dir();
+    fs::create_dir_all(&dir).map_err(|e| format!("mkdir failed: {e}"))?;
+    let safe_title: String = track
+        .title
+        .chars()
+        .map(|c| {
+            if matches!(c, '\\' | '/' | ':' | '*' | '?' | '"' | '<' | '>' | '|') || c.is_control() {
+                '_'
+            } else {
+                c
+            }
+        })
+        .take(64)
+        .collect();
+    let ext = if res.entry.mime.contains("mp4") { "m4a" } else { "webm" };
+    let dst = dir.join(format!("{} [{}].{ext}", safe_title.trim(), track.id));
+    let tmp = dst.with_extension(format!("{ext}.part"));
+    let mut file = fs::File::create(&tmp).map_err(|e| format!("create failed: {e}"))?;
+
+    let mut offset: u64 = 0;
+    let mut total = res.entry.content_length;
+    let mut buf = vec![0u8; 64 * 1024];
+    loop {
+        if let Some(t) = total {
+            if offset >= t {
+                break;
+            }
+        }
+        let end = match total {
+            Some(t) => (offset + 512 * 1024 - 1).min(t - 1),
+            None => offset + 512 * 1024 - 1,
+        };
+        let resp = agent
+            .get(&res.entry.url)
+            .set("User-Agent", &res.entry.user_agent)
+            .set("Range", &format!("bytes={offset}-{end}"))
+            .call()
+            .map_err(|e| format!("download failed: {e}"))?;
+        if total.is_none() {
+            if let Some(cr) = resp.header("Content-Range") {
+                total = cr.rsplit('/').next().and_then(|s| s.parse::<u64>().ok());
+            }
+        }
+        let mut reader = resp.into_reader();
+        let mut got = 0u64;
+        loop {
+            let n = reader.read(&mut buf).map_err(|e| format!("read failed: {e}"))?;
+            if n == 0 {
+                break;
+            }
+            file.write_all(&buf[..n]).map_err(|e| format!("write failed: {e}"))?;
+            got += n as u64;
+        }
+        offset += got;
+        if got == 0 {
+            break;
+        }
+    }
+    drop(file);
+    fs::rename(&tmp, &dst).map_err(|e| format!("finalize failed: {e}"))?;
+    Ok(dst)
+}
+
+pub fn list_local_downloads() -> Vec<ListRow> {
+    let dir = download_dir();
+    let Ok(rd) = fs::read_dir(&dir) else {
+        return Vec::new();
+    };
+    let mut out = Vec::new();
+    for entry in rd.flatten() {
+        let path: PathBuf = entry.path();
+        let ext = path.extension().and_then(|s| s.to_str()).unwrap_or("");
+        if !matches!(ext, "m4a" | "mp3" | "flac" | "ogg") {
+            continue;
+        }
+        let stem = path.file_stem().and_then(|s| s.to_str()).unwrap_or("Unknown");
+        let (title, id) = if let Some((name, rest)) = stem.rsplit_once(" [") {
+            (name.to_owned(), rest.trim_end_matches(']').to_owned())
+        } else {
+            (stem.to_owned(), stem.to_owned())
+        };
+        out.push(ListRow::Track(Track {
+            id,
+            title,
+            artist: "Local".to_owned(),
+            duration: String::new(),
+            thumb_url: None,
+            local_path: Some(path),
+        }));
+    }
+    out
+}
+
+pub fn local_download_for(id: &str) -> Option<PathBuf> {
+    let dir = download_dir();
+    let rd = fs::read_dir(&dir).ok()?;
+    let suffix = format!("[{id}]");
+    for entry in rd.flatten() {
+        let p = entry.path();
+        let ext = p.extension().and_then(|s| s.to_str()).unwrap_or("");
+        if !matches!(ext, "m4a" | "mp3" | "flac" | "ogg") {
+            continue;
+        }
+        if let Some(stem) = p.file_stem().and_then(|s| s.to_str()) {
+            if stem.ends_with(&suffix) {
+                return Some(p);
+            }
+        }
+    }
+    None
+}
+
+fn send_ytm_once(
+    agent: &crate::http::Client,
+    url: &str,
+    body: &Value,
+    cookie: Option<&str>,
+) -> Result<(u16, crate::http::Response), String> {
+    let profile = CLIENTS[3]; // WEB_REMIX
+    let mut req = agent
+        .post(url)
+        .set("User-Agent", profile.user_agent)
+        .set("X-YouTube-Client-Name", profile.client_id)
+        .set("X-YouTube-Client-Version", profile.version)
+        .set("Origin", ORIGIN_YTM)
+        .set("X-Origin", ORIGIN_YTM)
+        .set("Referer", "https://music.youtube.com/")
+        .set("Content-Type", "application/json");
+    if let Some(c) = cookie {
+        req = req.set("Cookie", c).set("X-Goog-AuthUser", "0");
+        if let Some(auth) = crate::auth::build_auth_header(c, ORIGIN_YTM, now_unix_i64().max(0) as u64) {
+            req = req.set("Authorization", &auth);
+        }
+    }
+    let resp = req
+        .send_json(body.clone())
+        .map_err(|e| format!("request failed: {e}"))?;
+    if let Some(c) = cookie {
+        let _ = crate::auth::persist_set_cookies(c, &resp.set_cookies());
+    }
+    let status = resp.status();
+    Ok((status, resp))
+}
+
+fn post_ytm_json(
+    agent: &crate::http::Client,
+    url: &str,
+    body: Value,
+    cookie: Option<&str>,
+) -> Result<Value, String> {
+    let (status, resp) = send_ytm_once(agent, url, &body, cookie)?;
+    // On auth failure, try a single zero-WebView RotateCookies refresh and retry once.
+    if (status == 401 || status == 403) && cookie.is_some() {
+        if let Some(c) = cookie {
+            if let crate::auth::RotateResult::Updated { cookie: fresh, .. } =
+                crate::auth::rotate_cookies(agent, c, CLIENTS[3].user_agent, false)
+            {
+                let (retry_status, retry_resp) =
+                    send_ytm_once(agent, url, &body, Some(&fresh))?;
+                if retry_status >= 400 {
+                    return Err(format!("HTTP {retry_status}"));
+                }
+                return retry_resp.into_json::<Value>();
+            }
+        }
+    }
+    if status >= 400 {
+        return Err(format!("HTTP {status}"));
+    }
+    resp.into_json::<Value>()
+}
+
+pub fn search_songs(
+    agent: &crate::http::Client,
+    query: &str,
+    visitor_data: Option<&str>,
+    cookie: Option<&str>,
+    limit: usize,
+) -> Result<Vec<ListRow>, String> {
+    let body = json!({
+        "query": query,
+        "params": "EgWKAQIIAWoKEAMQBBAJEAoQBQ%3D%3D",
+        "context": build_client_json(CLIENTS[3], visitor_data),
+    });
+    let json = post_ytm_json(agent, SEARCH_URL_YTM, body, cookie)?;
+    let mut out = Vec::new();
+    collect_rows(&json, &mut out, limit, false);
+    Ok(out)
+}
+
+pub fn fetch_browse_rows(
+    agent: &crate::http::Client,
+    browse_id: &str,
+    visitor_data: Option<&str>,
+    cookie: Option<&str>,
+    prefer_collections: bool,
+    limit: usize,
+) -> Result<Vec<ListRow>, String> {
+    let body = json!({
+        "browseId": browse_id,
+        "context": build_client_json(CLIENTS[3], visitor_data),
+    });
+    let json = post_ytm_json(agent, BROWSE_URL_YTM, body, cookie)?;
+    let mut out = Vec::new();
+    collect_rows(&json, &mut out, limit, prefer_collections);
+    Ok(out)
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct LyricLine {
+    pub time_ms: Option<u64>,
+    pub text: String,
+}
+
+#[derive(Debug, Clone)]
+pub struct LyricsData {
+    pub lines: Vec<LyricLine>,
+    pub synced: bool,
+}
+
+use std::fmt::Write as _;
+fn urlencode(s: &str) -> String {
+    let mut out = String::with_capacity(s.len());
+    for b in s.bytes() {
+        if b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.' | b'~') {
+            out.push(b as char);
+        } else if b == b' ' {
+            out.push_str("%20");
+        } else {
+            let _ = write!(&mut out, "%{b:02X}");
+        }
+    }
+    out
+}
+
+fn parse_duration_secs(s: &str) -> Option<u64> {
+    let mut parts = s.trim().split(':');
+    let first = parts.next()?.parse::<u64>().ok()?;
+    let second = parts.next()?.parse::<u64>().ok()?;
+    match parts.next() {
+        Some(third) => Some(first * 3600 + second * 60 + third.parse::<u64>().ok()?),
+        None => Some(first * 60 + second),
+    }
+}
+
+fn parse_lrc_timestamp(tag: &str) -> Option<u64> {
+    let (mm, rest) = tag.split_once(':')?;
+    if mm.is_empty() || !mm.chars().all(|c| c.is_ascii_digit()) {
+        return None;
+    }
+    let mins = mm.parse::<u64>().ok()?;
+    let (ss, frac_ms) = match rest.split_once('.').or_else(|| rest.split_once(':')) {
+        Some((s, f)) => {
+            if s.is_empty() || !s.chars().all(|c| c.is_ascii_digit()) || f.is_empty() || !f.chars().all(|c| c.is_ascii_digit()) {
+                return None;
+            }
+            let ms = match f.len() {
+                1 => f.parse::<u64>().ok()? * 100,
+                2 => f.parse::<u64>().ok()? * 10,
+                _ => f[..3].parse::<u64>().ok()?,
+            };
+            (s.parse::<u64>().ok()?, ms)
+        }
+        None => {
+            if rest.is_empty() || !rest.chars().all(|c| c.is_ascii_digit()) {
+                return None;
+            }
+            (rest.parse::<u64>().ok()?, 0)
+        }
+    };
+    Some((mins * 60 + ss) * 1000 + frac_ms)
+}
+
+pub fn parse_lrc(raw: &str) -> Vec<LyricLine> {
+    let mut out = Vec::new();
+    for line in raw.lines() {
+        let mut rest = line.trim();
+        let mut stamps = Vec::new();
+        while let Some(after_open) = rest.strip_prefix('[') {
+            let Some(close_idx) = after_open.find(']') else {
+                break;
+            };
+            let tag = &after_open[..close_idx];
+            if let Some(ms) = parse_lrc_timestamp(tag) {
+                stamps.push(ms);
+                rest = &after_open[close_idx + 1..];
+            } else {
+                // Skip non-timestamp metadata tags like [ar:...], [ti:...].
+                if stamps.is_empty() {
+                    rest = "";
+                }
+                break;
+            }
+        }
+        if stamps.is_empty() {
+            continue;
+        }
+        let text = rest.trim().to_owned();
+        for ms in stamps {
+            out.push(LyricLine {
+                time_ms: Some(ms),
+                text: text.clone(),
+            });
+        }
+    }
+    out.sort_by_key(|l| l.time_ms.unwrap_or(0));
+    out
+}
+
+fn fetch_lrclib(agent: &crate::http::Client, track: &Track) -> Option<(Option<String>, Option<String>)> {
+    let title = track.title.trim();
+    let artist = track.artist.trim().trim_end_matches(" - Topic").trim();
+    if title.is_empty() || artist.is_empty() || artist.eq_ignore_ascii_case("Local") {
+        return None;
+    }
+    let mut url = format!(
+        "https://lrclib.net/api/get?track_name={}&artist_name={}",
+        urlencode(title),
+        urlencode(artist)
+    );
+    if let Some(secs) = parse_duration_secs(&track.duration) {
+        let _ = write!(&mut url, "&duration={secs}");
+    }
+    let resp = agent
+        .get(&url)
+        .set("User-Agent", "MinTubeMusic/0.2.0 (https://github.com/droopy-snoot/mintube-music)")
+        .call()
+        .ok()?;
+    if resp.status() != 200 {
+        return None;
+    }
+    let v: Value = resp.into_json().ok()?;
+    let synced = v
+        .get("syncedLyrics")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_owned);
+    let plain = v
+        .get("plainLyrics")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_owned);
+    (synced.is_some() || plain.is_some()).then_some((synced, plain))
+}
+
+pub fn fetch_lyrics_data(
+    agent: &crate::http::Client,
+    track: &Track,
+    visitor_data: Option<&str>,
+    cookie: Option<&str>,
+) -> Option<LyricsData> {
+    let lrc = fetch_lrclib(agent, track);
+    if let Some((Some(synced_raw), _)) = &lrc {
+        let lines = parse_lrc(synced_raw);
+        if !lines.is_empty() {
+            return Some(LyricsData {
+                lines,
+                synced: true,
+            });
+        }
+    }
+    if let Some(ytm_text) = fetch_lyrics(agent, &track.id, visitor_data, cookie) {
+        let lines = ytm_text
+            .lines()
+            .map(|l| LyricLine {
+                time_ms: None,
+                text: l.to_owned(),
+            })
+            .collect();
+        return Some(LyricsData {
+            lines,
+            synced: false,
+        });
+    }
+    if let Some((_, Some(plain_raw))) = lrc {
+        let lines = plain_raw
+            .lines()
+            .map(|l| LyricLine {
+                time_ms: None,
+                text: l.to_owned(),
+            })
+            .collect();
+        return Some(LyricsData {
+            lines,
+            synced: false,
+        });
+    }
+    None
+}
+
+pub fn fetch_lyrics(
+    agent: &crate::http::Client,
+    video_id: &str,
+    visitor_data: Option<&str>,
+    cookie: Option<&str>,
+) -> Option<String> {
+    let next_body = json!({
+        "videoId": video_id,
+        "context": build_client_json(CLIENTS[3], visitor_data),
+    });
+    let next_json = post_ytm_json(agent, NEXT_URL_YTM, next_body, cookie).ok()?;
+    let lyrics_id = find_lyrics_browse_id(&next_json)?;
+    let browse_body = json!({
+        "browseId": lyrics_id,
+        "context": build_client_json(CLIENTS[3], visitor_data),
+    });
+    let browse_json = post_ytm_json(agent, BROWSE_URL_YTM, browse_body, cookie).ok()?;
+    find_lyrics_text(&browse_json)
+}
+
+fn find_lyrics_browse_id(v: &Value) -> Option<String> {
+    match v {
+        Value::Object(map) => {
+            if let Some(title) = map.get("title").and_then(Value::as_str) {
+                if title.eq_ignore_ascii_case("Lyrics") {
+                    if let Some(bid) = map
+                        .get("endpoint")
+                        .and_then(|e| e.get("browseEndpoint"))
+                        .and_then(|b| b.get("browseId"))
+                        .and_then(Value::as_str)
+                    {
+                        if bid.starts_with("MPLYt_") {
+                            return Some(bid.to_owned());
+                        }
+                    }
+                }
+            }
+            if let Some(bid) = map.get("browseId").and_then(Value::as_str) {
+                if bid.starts_with("MPLYt_") {
+                    return Some(bid.to_owned());
+                }
+            }
+            for child in map.values() {
+                if let Some(found) = find_lyrics_browse_id(child) {
+                    return Some(found);
+                }
+            }
+            None
+        }
+        Value::Array(arr) => arr.iter().find_map(find_lyrics_browse_id),
+        _ => None,
+    }
+}
+
+fn find_lyrics_text(v: &Value) -> Option<String> {
+    match v {
+        Value::Object(map) => {
+            if let Some(shelf) = map.get("musicDescriptionShelfRenderer") {
+                let text = shelf.get("description").map(join_runs_text).unwrap_or_default();
+                let trimmed = text.trim();
+                if !trimmed.is_empty() {
+                    return Some(trimmed.to_owned());
+                }
+            }
+            for child in map.values() {
+                if let Some(found) = find_lyrics_text(child) {
+                    return Some(found);
+                }
+            }
+            None
+        }
+        Value::Array(arr) => arr.iter().find_map(find_lyrics_text),
+        _ => None,
+    }
+}
+
+fn first_run_text(v: &Value) -> Option<&str> {
+    v.get("runs")?.as_array()?.first()?.get("text")?.as_str()
+}
+
+fn join_runs_text(v: &Value) -> String {
+    v.get("runs")
+        .and_then(Value::as_array)
+        .map(|arr| {
+            arr.iter()
+                .filter_map(|r| r.get("text").and_then(Value::as_str))
+                .collect::<String>()
+        })
+        .unwrap_or_default()
+}
+
+fn find_key_str(v: &Value, key: &str, min_len: usize) -> Option<String> {
+    match v {
+        Value::Object(map) => {
+            if let Some(s) = map.get(key).and_then(Value::as_str) {
+                if s.len() >= min_len {
+                    return Some(s.to_owned());
+                }
+            }
+            for child in map.values() {
+                if let Some(found) = find_key_str(child, key, min_len) {
+                    return Some(found);
+                }
+            }
+            None
+        }
+        Value::Array(arr) => arr.iter().find_map(|c| find_key_str(c, key, min_len)),
+        _ => None,
+    }
+}
+
+fn looks_like_duration(s: &str) -> bool {
+    let parts: Vec<&str> = s.split(':').collect();
+    (2..=3).contains(&parts.len())
+        && parts
+            .iter()
+            .all(|p| !p.is_empty() && p.chars().all(|c| c.is_ascii_digit()))
+}
+
+fn normalize_thumb_url(raw: &str) -> String {
+    if raw.contains("googleusercontent.com") {
+        if let Some((base, _)) = raw.split_once('=') {
+            return format!("{base}=w360-h360-l90-rj");
+        }
+    }
+    raw.to_owned()
+}
+
+fn extract_thumb_url(v: &Value) -> Option<String> {
+    let arr = v
+        .get("thumbnail")
+        .and_then(|t| {
+            t.get("musicThumbnailRenderer")
+                .and_then(|m| m.get("thumbnail"))
+                .or(Some(t))
+        })
+        .and_then(|t| t.get("thumbnails"))
+        .or_else(|| v.get("thumbnailRenderer")?.get("musicThumbnailRenderer")?.get("thumbnail")?.get("thumbnails"))
+        .and_then(Value::as_array)?;
+    arr.last()?
+        .get("url")
+        .and_then(Value::as_str)
+        .filter(|s| s.starts_with("https://"))
+        .map(normalize_thumb_url)
+}
+
+pub fn fetch_cover_bytes(agent: &crate::http::Client, track: &Track) -> Option<Vec<u8>> {
+    let mut urls: Vec<String> = Vec::with_capacity(2);
+    if let Some(ref u) = track.thumb_url {
+        urls.push(u.clone());
+    }
+    urls.push(format!("https://i.ytimg.com/vi/{}/hqdefault.jpg", track.id));
+    for url in urls {
+        let Ok(resp) = agent.get(&url).call() else {
+            continue;
+        };
+        let mut buf = Vec::new();
+        if resp.into_reader().take(512 * 1024).read_to_end(&mut buf).is_ok() && buf.len() > 256 {
+            return Some(buf);
+        }
+    }
+    None
+}
+
+pub fn fetch_mini_cover_bytes(
+    agent: &crate::http::Client,
+    id: &str,
+    thumb_url: Option<&str>,
+) -> Option<Vec<u8>> {
+    let mut urls: Vec<String> = Vec::with_capacity(2);
+    if let Some(u) = thumb_url {
+        let small = if u.contains("googleusercontent.com") {
+            u.split_once('=')
+                .map(|(base, _)| format!("{base}=w64-h64-l90-rj"))
+                .unwrap_or_else(|| u.to_owned())
+        } else {
+            u.to_owned()
+        };
+        urls.push(small);
+    }
+    if id.len() == 11 {
+        urls.push(format!("https://i.ytimg.com/vi/{id}/default.jpg"));
+    }
+    for url in urls {
+        let Ok(resp) = agent.get(&url).call() else {
+            continue;
+        };
+        let mut buf = Vec::new();
+        if resp.into_reader().take(256 * 1024).read_to_end(&mut buf).is_ok() && buf.len() > 256 {
+            return Some(buf);
+        }
+    }
+    None
+}
+
+fn parse_responsive_track(item: &Value) -> Option<Track> {
+    let id = item
+        .get("playlistItemData")
+        .and_then(|p| p.get("videoId"))
+        .and_then(Value::as_str)
+        .filter(|s| s.len() == 11)
+        .map(str::to_owned)
+        .or_else(|| find_key_str(item.get("overlay")?, "videoId", 11).filter(|s| s.len() == 11))?;
+    let cols = item.get("flexColumns")?.as_array()?;
+    let title = cols
+        .first()
+        .and_then(|c| c.get("musicResponsiveListItemFlexColumnRenderer"))
+        .and_then(|r| r.get("text"))
+        .and_then(first_run_text)?
+        .to_owned();
+    let meta = cols
+        .get(1)
+        .and_then(|c| c.get("musicResponsiveListItemFlexColumnRenderer"))
+        .and_then(|r| r.get("text"))
+        .map(join_runs_text)
+        .unwrap_or_default();
+    let mut artist = String::new();
+    let mut duration = String::new();
+    for part in meta.split('•').map(str::trim).filter(|s| !s.is_empty()) {
+        if looks_like_duration(part) {
+            duration = part.to_owned();
+        } else if artist.is_empty() && !matches!(part, "Song" | "Video" | "Album" | "Single") {
+            artist = part.to_owned();
+        }
+    }
+    Some(Track {
+        id,
+        title,
+        artist,
+        duration,
+        thumb_url: extract_thumb_url(item),
+        local_path: None,
+    })
+}
+
+fn parse_two_row(two_row: &Value, prefer_collections: bool) -> Option<ListRow> {
+    let nav = two_row.get("navigationEndpoint")?;
+    let title = two_row.get("title").and_then(first_run_text)?.to_owned();
+    let subtitle = two_row.get("subtitle").map(join_runs_text).unwrap_or_default();
+
+    let browse_id = nav
+        .get("browseEndpoint")
+        .and_then(|b| b.get("browseId"))
+        .and_then(Value::as_str)
+        .filter(|s| !s.is_empty() && *s != "FEmusic_liked_videos")
+        .map(str::to_owned);
+    let video_id = find_key_str(nav, "videoId", 11).filter(|s| s.len() == 11);
+
+    if prefer_collections {
+        if let Some(bid) = browse_id {
+            return Some(ListRow::Collection(Collection {
+                browse_id: bid,
+                title,
+                subtitle,
+                thumb_url: extract_thumb_url(two_row),
+            }));
+        }
+    }
+    if let Some(id) = video_id {
+        return Some(ListRow::Track(Track {
+            id,
+            title,
+            artist: subtitle,
+            duration: String::new(),
+            thumb_url: extract_thumb_url(two_row),
+            local_path: None,
+        }));
+    }
+    browse_id.map(|bid| {
+        ListRow::Collection(Collection {
+            browse_id: bid,
+            title,
+            subtitle,
+            thumb_url: extract_thumb_url(two_row),
+        })
+    })
+}
+
+fn push_unique_row(out: &mut Vec<ListRow>, row: ListRow) {
+    let dup = match &row {
+        ListRow::Track(t) => out.iter().any(|r| matches!(r, ListRow::Track(x) if x.id == t.id)),
+        ListRow::Collection(c) => out
+            .iter()
+            .any(|r| matches!(r, ListRow::Collection(x) if x.browse_id == c.browse_id)),
+    };
+    if !dup {
+        out.push(row);
+    }
+}
+
+fn collect_rows(v: &Value, out: &mut Vec<ListRow>, limit: usize, prefer_collections: bool) {
+    if out.len() >= limit {
+        return;
+    }
+    match v {
+        Value::Object(map) => {
+            if let Some(item) = map.get("musicResponsiveListItemRenderer") {
+                if prefer_collections {
+                    if let Some(bid) = item
+                        .get("navigationEndpoint")
+                        .and_then(|n| n.get("browseEndpoint"))
+                        .and_then(|b| b.get("browseId"))
+                        .and_then(Value::as_str)
+                    {
+                        if let Some(title) = item
+                            .get("flexColumns")
+                            .and_then(Value::as_array)
+                            .and_then(|a| a.first())
+                            .and_then(|c| c.get("musicResponsiveListItemFlexColumnRenderer"))
+                            .and_then(|r| r.get("text"))
+                            .and_then(first_run_text)
+                        {
+                            let subtitle = item
+                                .get("flexColumns")
+                                .and_then(Value::as_array)
+                                .and_then(|a| a.get(1))
+                                .and_then(|c| c.get("musicResponsiveListItemFlexColumnRenderer"))
+                                .and_then(|r| r.get("text"))
+                                .map(join_runs_text)
+                                .unwrap_or_default();
+                            push_unique_row(
+                                out,
+                                ListRow::Collection(Collection {
+                                    browse_id: bid.to_owned(),
+                                    title: title.to_owned(),
+                                    subtitle,
+                                    thumb_url: extract_thumb_url(item),
+                                }),
+                            );
+                            return;
+                        }
+                    }
+                }
+                if let Some(track) = parse_responsive_track(item) {
+                    push_unique_row(out, ListRow::Track(track));
+                    return;
+                }
+            }
+            if let Some(two_row) = map.get("musicTwoRowItemRenderer") {
+                if let Some(row) = parse_two_row(two_row, prefer_collections) {
+                    push_unique_row(out, row);
+                    return;
+                }
+            }
+            for child in map.values() {
+                collect_rows(child, out, limit, prefer_collections);
+                if out.len() >= limit {
+                    return;
+                }
+            }
+        }
+        Value::Array(arr) => {
+            for child in arr {
+                collect_rows(child, out, limit, prefer_collections);
+                if out.len() >= limit {
+                    return;
+                }
+            }
+        }
+        _ => {}
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn parses_expire_visitor_sapisid_and_responsive_item() {
+        assert_eq!(
+            parse_expire_param("https://rr1.googlevideo.com/videoplayback?itag=140&expire=1799999999"),
+            Some(1799999999)
+        );
+        assert_eq!(
+            extract_visitor_data_from_html(r#"{"VISITOR_DATA":"Cgt1234"}"#).as_deref(),
+            Some("Cgt1234")
+        );
+        assert_eq!(extract_sapisid("SID=a; SAPISID=tok123"), Some("tok123"));
+        let h = make_sapisidhash("tok123", ORIGIN_YTM, 1700000000);
+        assert_eq!(h.len(), "SAPISIDHASH 1700000000_".len() + 40);
+
+        let sample = json!({
+            "musicResponsiveListItemRenderer": {
+                "playlistItemData": { "videoId": "5NV6Rdv1a3I" },
+                "flexColumns": [
+                    { "musicResponsiveListItemFlexColumnRenderer": { "text": { "runs": [{ "text": "Get Lucky" }] } } },
+                    { "musicResponsiveListItemFlexColumnRenderer": { "text": { "runs": [{ "text": "Song • Daft Punk • 4:09" }] } } }
+                ]
+            }
+        });
+        let mut rows = Vec::new();
+        collect_rows(&sample, &mut rows, 5, false);
+        assert_eq!(rows.len(), 1);
+        match &rows[0] {
+            ListRow::Track(t) => {
+                assert_eq!(t.title, "Get Lucky");
+                assert_eq!(t.artist, "Daft Punk");
+                assert_eq!(t.duration, "4:09");
+            }
+            _ => panic!("expected Track"),
+        }
+    }
+
+    #[test]
+    fn parses_synced_lrc_and_skips_metadata() {
+        let raw = "[ar:Daft Punk]\n[ti:Get Lucky]\n[00:12.34] Like the legend\n[00:15.5][01:02.005] We're up all night\n";
+        let lines = parse_lrc(raw);
+        assert_eq!(lines.len(), 3);
+        assert_eq!(lines[0].time_ms, Some(12_340));
+        assert_eq!(lines[0].text, "Like the legend");
+        assert_eq!(lines[1].time_ms, Some(15_500));
+        assert_eq!(lines[1].text, "We're up all night");
+        assert_eq!(lines[2].time_ms, Some(62_005));
+        assert_eq!(parse_duration_secs("4:09"), Some(249));
+        assert_eq!(parse_duration_secs("1:02:03"), Some(3723));
+        assert_eq!(urlencode("Daft Punk & Co"), "Daft%20Punk%20%26%20Co");
+    }
+}

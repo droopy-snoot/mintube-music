@@ -1,0 +1,6 @@
+/target/
+/mintube-core/target/
+/dist/
+*.log
+cookies.txt
+*.zip

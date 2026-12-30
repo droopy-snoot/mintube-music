@@ -1,0 +1,27 @@
+# yaml-language-server: $schema=https://aka.ms/winget-manifest.singleton.1.6.0.schema.json
+PackageIdentifier: droopy-snoot.MinTubeMusic
+PackageVersion: 1.0.0
+PackageLocale: en-US
+Publisher: droopy-snoot
+PublisherUrl: https://github.com/droopy-snoot
+PackageName: MinTube Music
+PackageUrl: https://github.com/droopy-snoot/mintube-music
+License: MIT
+LicenseUrl: https://github.com/droopy-snoot/mintube-music/blob/main/LICENSE
+ShortDescription: Minimal borderless dark pure-Rust YouTube Music player (zero yt-dlp, zero WebView).
+Tags:
+  - youtube-music
+  - terminal
+  - tui
+  - rust
+  - music
+Installers:
+  - Architecture: x64
+    InstallerType: inno
+    Scope: user
+    InstallerUrl: https://github.com/droopy-snoot/mintube-music/releases/download/v1.0.0/mintube-music-v1.0.0-x86_64-windows-setup.exe
+    InstallerSha256: 0000000000000000000000000000000000000000000000000000000000000000
+    InstallerSwitches:
+      Silent: /VERYSILENT /NORESTART /CURRENTUSER
+ManifestType: singleton
+ManifestVersion: 1.6.0

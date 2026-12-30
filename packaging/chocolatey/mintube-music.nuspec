@@ -1,0 +1,20 @@
+<?xml version="1.0" encoding="utf-8"?>
+<package xmlns="http://schemas.microsoft.com/packaging/2015/06/nuspec.xsd">
+  <metadata>
+    <id>mintube-music</id>
+    <version>1.0.0</version>
+    <title>MinTube Music</title>
+    <authors>droopy-snoot</authors>
+    <projectUrl>https://github.com/droopy-snoot/mintube-music</projectUrl>
+    <projectSourceUrl>https://github.com/droopy-snoot/mintube-music</projectSourceUrl>
+    <bugTrackerUrl>https://github.com/droopy-snoot/mintube-music/issues</bugTrackerUrl>
+    <licenseUrl>https://github.com/droopy-snoot/mintube-music/blob/main/LICENSE</licenseUrl>
+    <requireLicenseAcceptance>false</requireLicenseAcceptance>
+    <tags>youtube-music terminal tui rust windows-terminal music-player</tags>
+    <summary>Minimal borderless dark pure-Rust YouTube Music player.</summary>
+    <description>A tiny native Rust YouTube Music desktop player (mintube-core) and borderless dark Windows Terminal runner with Sixel album art, synced LRCLIB lyrics, zero yt-dlp, zero Python, and zero WebView.</description>
+  </metadata>
+  <files>
+    <file src="tools\**" target="tools" />
+  </files>
+</package>

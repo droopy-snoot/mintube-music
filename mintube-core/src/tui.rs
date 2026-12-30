@@ -1,0 +1,2463 @@
+use std::collections::{HashMap, HashSet};
+use std::io::{self, Write};
+use std::sync::mpsc::{self, Receiver, Sender};
+use std::thread;
+use std::time::{Duration, Instant};
+
+use crossterm::event::{
+    self, DisableMouseCapture, EnableMouseCapture, Event, KeyCode, KeyEventKind, KeyModifiers,
+    MouseButton, MouseEventKind,
+};
+use crossterm::execute;
+use crossterm::terminal::{
+    disable_raw_mode, enable_raw_mode, EnterAlternateScreen, LeaveAlternateScreen,
+};
+use ratatui::backend::CrosstermBackend;
+use ratatui::layout::{Alignment, Constraint, Direction, Layout, Rect};
+use ratatui::style::{Color, Modifier, Style};
+use ratatui::text::{Line, Span};
+use ratatui::widgets::{Block, BorderType, Borders, Clear, List, ListItem, ListState, Paragraph};
+use ratatui::Terminal;
+use souvlaki::{
+    MediaControlEvent, MediaControls, MediaMetadata, MediaPlayback, MediaPosition, PlatformConfig,
+};
+use unicode_width::UnicodeWidthStr;
+
+use crate::audio::{AudioEngine, PlaybackSnapshot};
+use crate::auth::{check_auth_status, rotate_cookies, AuthStatus, RotateResult};
+use crate::bar::BarHandle;
+use crate::img::decode_to_square_rgba;
+use crate::innertube::{
+    download_track, ensure_visitor_data, fetch_browse_rows, fetch_cover_bytes,
+    fetch_lyrics_data, fetch_mini_cover_bytes, list_local_downloads, load_cache,
+    load_cookie_header, load_volume_pct, local_download_for, make_agent, resolve_track,
+    save_volume_pct, search_songs, CachedUrl, ListRow, LyricLine, LyricsData, Track, CLIENTS,
+};
+use crate::sixel::{encode_sixel, encode_sixel_mini};
+
+const LOGO_BYTES: &[u8] = include_bytes!("../assets/mintube.png");
+const BG_RGB: [u8; 3] = [0x13, 0x11, 0x15];
+
+// Palette — refined studio obsidian + 3-step mint equalizer gradient
+const BG: Color = Color::Rgb(0x13, 0x11, 0x15);
+const SIDEBAR_BG: Color = Color::Rgb(0x17, 0x15, 0x1A);
+const DOCK_BG: Color = Color::Rgb(0x14, 0x12, 0x17);
+const SEL_BG: Color = Color::Rgb(0x25, 0x22, 0x2B);
+const LINE_COL: Color = Color::Rgb(0x29, 0x25, 0x30);
+const TRACK_COL: Color = Color::Rgb(0x36, 0x31, 0x40);
+const FG: Color = Color::Rgb(0xF2, 0xF0, 0xF5);
+const FG_SOFT: Color = Color::Rgb(0xA4, 0x9D, 0xAD);
+const FG_DIM: Color = Color::Rgb(0x63, 0x5D, 0x6B);
+const MINT_1: Color = Color::Rgb(0x14, 0xB8, 0xA6);
+const MINT_2: Color = Color::Rgb(0x2D, 0xD4, 0xBF);
+const MINT_3: Color = Color::Rgb(0x6E, 0xE7, 0xB7);
+const WARN: Color = Color::Rgb(0xF5, 0x9E, 0x0B);
+const ERR: Color = Color::Rgb(0xF8, 0x71, 0x71);
+
+const SIDEBAR_WIDTH: u16 = 21;
+const RIGHT_PANEL_WIDTH: u16 = 32;
+const SPINNER: [&str; 8] = ["⠋", "⠙", "⠹", "⠸", "⠼", "⠴", "⠦", "⠧"];
+const EQ_GLYPHS: [char; 8] = ['▁', '▂', '▃', '▄', '▅', '▆', '▇', '█'];
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Source {
+    Home,
+    Playlists,
+    Fav,
+    Albums,
+    Artists,
+    Search,
+    Queue,
+    Downloads,
+}
+
+const SOURCES: [Source; 8] = [
+    Source::Home,
+    Source::Playlists,
+    Source::Fav,
+    Source::Albums,
+    Source::Artists,
+    Source::Search,
+    Source::Queue,
+    Source::Downloads,
+];
+
+impl Source {
+    fn name(self) -> &'static str {
+        match self {
+            Self::Home => "Home",
+            Self::Playlists => "Playlists",
+            Self::Fav => "Fav",
+            Self::Albums => "Albums",
+            Self::Artists => "Artists",
+            Self::Search => "Search",
+            Self::Queue => "Queue",
+            Self::Downloads => "Downloads",
+        }
+    }
+    fn icon(self) -> &'static str {
+        match self {
+            Self::Home => "⌂",
+            Self::Playlists => "≡",
+            Self::Fav => "♡",
+            Self::Albums => "◎",
+            Self::Artists => "♫",
+            Self::Search => "⌕",
+            Self::Queue => "▤",
+            Self::Downloads => "↓",
+        }
+    }
+    fn key(self) -> &'static str {
+        match self {
+            Self::Home => "1",
+            Self::Playlists => "2",
+            Self::Fav => "3",
+            Self::Albums => "4",
+            Self::Artists => "5",
+            Self::Search => "6",
+            Self::Queue => "7",
+            Self::Downloads => "8",
+        }
+    }
+    fn index(self) -> usize {
+        SOURCES.iter().position(|s| *s == self).unwrap_or(0)
+    }
+    fn browse_info(self) -> Option<(&'static str, bool)> {
+        match self {
+            Self::Home => Some(("FEmusic_home", false)),
+            Self::Playlists => Some(("FEmusic_liked_playlists", true)),
+            Self::Fav => Some(("FEmusic_liked_videos", false)),
+            Self::Albums => Some(("FEmusic_liked_albums", true)),
+            Self::Artists => Some(("FEmusic_library_corpus_track_artists", true)),
+            _ => None,
+        }
+    }
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum InputMode {
+    None,
+    Search,
+    Filter,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum RepeatMode {
+    Off,
+    All,
+    One,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum RightTab {
+    Lyrics,
+    UpNext,
+}
+
+struct SubView {
+    title: String,
+    rows: Vec<ListRow>,
+}
+
+struct StreamMeta {
+    itag: i64,
+    api_ms: u128,
+    cached: bool,
+}
+
+enum BgEvent {
+    Loaded {
+        source: Source,
+        sub_title: Option<String>,
+        result: Result<Vec<ListRow>, String>,
+        ms: u128,
+    },
+    Resolved {
+        track: Track,
+        result: Result<(CachedUrl, u128, bool), String>,
+        auto_play: bool,
+    },
+    Lyrics(String, Option<LyricsData>),
+    Cover(String, u32, String, String), // (id, side_px, hero_sixel, mini_sixel)
+    MiniCover(String, String),
+    Media(MediaControlEvent),
+    Downloaded(Result<String, String>),
+    AuthChecked {
+        status: AuthStatus,
+        rotated_cookie: Option<String>,
+    },
+}
+
+struct App {
+    source: Source,
+    input_mode: InputMode,
+    search_query: String,
+    filter_text: String,
+    show_help: bool,
+    show_right: bool,
+    right_tab: RightTab,
+    lyrics_track_id: Option<String>,
+    lyrics_lines: Vec<LyricLine>,
+    lyrics_synced: bool,
+    lyrics_auto_scroll: bool,
+    lyrics_wrapped: Vec<(Option<u64>, String)>,
+    lyrics_wrap_w: usize,
+    lyrics_scroll: usize,
+    logo_mini: Vec<Line<'static>>,
+    cover_sixel: Option<(String, u32, String)>,
+    mini_sixels: HashMap<String, String>,
+    mini_requested: HashSet<String>,
+    mini_tx: Sender<(String, Option<String>)>,
+    last_mini_rows: HashMap<u16, (u16, String, bool, bool)>,
+    last_show_minis: bool,
+    logo_sixel: Option<(u32, String)>,
+    last_sixel_key: Option<(String, Rect, u32)>,
+    last_art_area: Rect,
+    busy: bool,
+    lists: [Vec<ListRow>; 8],
+    sub_view: Option<SubView>,
+    queue: Vec<Track>,
+    queue_idx: Option<usize>,
+    shuffle: bool,
+    repeat: RepeatMode,
+    list_state: ListState,
+    current: Option<Track>,
+    stream_meta: Option<StreamMeta>,
+    status: String,
+    status_is_err: bool,
+    audio: AudioEngine,
+    tx: Sender<BgEvent>,
+    rx: Receiver<BgEvent>,
+    visitor_data: Option<String>,
+    cookie: Option<String>,
+    auth_status: AuthStatus,
+    last_auth_refresh: Instant,
+    prefetched_for: Option<String>,
+    tick: usize,
+    last_list_area: Rect,
+    last_lyrics_area: Rect,
+    last_wrapped_lyrics_len: usize,
+    last_sidebar_rows: Vec<(u16, Source)>,
+    last_progress_area: Rect,
+    last_volume_area: Rect,
+    volume_hovered: bool,
+    bar: BarHandle,
+    media: Option<MediaControls>,
+    media_attempted: bool,
+    last_media_state: (Option<String>, bool, bool, u64),
+}
+
+impl App {
+    fn new() -> Self {
+        let (tx, rx) = mpsc::channel();
+        // Single background worker fetches tiny 64px thumbs so scrolling never spawns thread storms.
+        let (mini_tx, mini_rx) = mpsc::channel::<(String, Option<String>)>();
+        let mini_out = tx.clone();
+        thread::spawn(move || {
+            let agent = make_agent();
+            while let Ok((id, thumb_url)) = mini_rx.recv() {
+                let Some(bytes) = fetch_mini_cover_bytes(&agent, &id, thumb_url.as_deref()) else {
+                    continue;
+                };
+                let Some(img) = decode_to_square_rgba(&bytes, 20) else {
+                    continue;
+                };
+                let encoded = encode_sixel_mini(&img, BG_RGB);
+                let _ = mini_out.send(BgEvent::MiniCover(id, encoded));
+            }
+        });
+        let mut cache = load_cache();
+        let cookie = load_cookie_header();
+        let agent = make_agent();
+        ensure_visitor_data(&agent, &mut cache, cookie.as_deref());
+        let mut list_state = ListState::default();
+        list_state.select(Some(0));
+        let start_source = if cookie.is_some() {
+            Source::Home
+        } else {
+            Source::Search
+        };
+        let logo_mini = render_mintube_logo_mini(SIDEBAR_BG);
+        let init_vol = load_volume_pct();
+        let mut app = Self {
+            source: start_source,
+            input_mode: if cookie.is_some() {
+                InputMode::None
+            } else {
+                InputMode::Search
+            },
+            search_query: String::new(),
+            filter_text: String::new(),
+            show_help: false,
+            show_right: true,
+            right_tab: RightTab::Lyrics,
+            lyrics_track_id: None,
+            lyrics_lines: Vec::new(),
+            lyrics_synced: false,
+            lyrics_auto_scroll: true,
+            lyrics_wrapped: Vec::new(),
+            lyrics_wrap_w: 0,
+            lyrics_scroll: 0,
+            logo_mini,
+            cover_sixel: None,
+            mini_sixels: HashMap::new(),
+            mini_requested: HashSet::new(),
+            mini_tx,
+            last_mini_rows: HashMap::new(),
+            last_show_minis: false,
+            logo_sixel: None,
+            last_sixel_key: None,
+            last_art_area: Rect::default(),
+            busy: false,
+            lists: Default::default(),
+            sub_view: None,
+            queue: Vec::new(),
+            queue_idx: None,
+            shuffle: false,
+            repeat: RepeatMode::Off,
+            list_state,
+            current: None,
+            stream_meta: None,
+            status: if cookie.is_some() {
+                "Loading…".to_owned()
+            } else {
+                "Press S to search".to_owned()
+            },
+            status_is_err: false,
+            audio: AudioEngine::new(init_vol),
+            tx,
+            rx,
+            visitor_data: cache.visitor_data.clone(),
+            auth_status: if cookie.is_some() {
+                AuthStatus::SignedIn {
+                    account_name: None,
+                    is_premium: false,
+                }
+            } else {
+                AuthStatus::Guest
+            },
+            cookie,
+            last_auth_refresh: Instant::now(),
+            prefetched_for: None,
+            tick: 0,
+            last_list_area: Rect::default(),
+            last_lyrics_area: Rect::default(),
+            last_wrapped_lyrics_len: 0,
+            last_sidebar_rows: Vec::new(),
+            last_progress_area: Rect::default(),
+            last_volume_area: Rect::default(),
+            volume_hovered: false,
+            bar: BarHandle::spawn(),
+            media: None,
+            media_attempted: false,
+            last_media_state: (None, false, false, 0),
+        };
+        app.lists[Source::Downloads.index()] = list_local_downloads();
+        if app.cookie.is_some() {
+            app.load_source(Source::Home, false);
+            app.spawn_auth_refresh(false);
+        }
+        app
+    }
+
+    fn spawn_auth_refresh(&mut self, force_rotate: bool) {
+        let Some(cookie) = self.cookie.clone() else {
+            return;
+        };
+        self.last_auth_refresh = Instant::now();
+        let tx = self.tx.clone();
+        let vd = self.visitor_data.clone();
+        thread::spawn(move || {
+            let agent = make_agent();
+            let mut active = cookie;
+            let mut rotated_cookie = None;
+            if let RotateResult::Updated { cookie: fresh, .. } =
+                rotate_cookies(&agent, &active, CLIENTS[3].user_agent, force_rotate)
+            {
+                active = fresh.clone();
+                rotated_cookie = Some(fresh);
+            }
+            let (status, menu_rotated) = check_auth_status(
+                &agent,
+                Some(&active),
+                vd.as_deref(),
+                CLIENTS[3].user_agent,
+                CLIENTS[3].client_id,
+                CLIENTS[3].version,
+            );
+            if let Some((fresh, _)) = menu_rotated {
+                rotated_cookie = Some(fresh);
+            }
+            let _ = tx.send(BgEvent::AuthChecked {
+                status,
+                rotated_cookie,
+            });
+        });
+    }
+
+    fn visible_rows(&self) -> Vec<ListRow> {
+        let raw: Vec<ListRow> = if self.source == Source::Queue {
+            self.queue.iter().cloned().map(ListRow::Track).collect()
+        } else if let Some(ref sv) = self.sub_view {
+            sv.rows.clone()
+        } else {
+            self.lists[self.source.index()].clone()
+        };
+        let f = self.filter_text.trim().to_ascii_lowercase();
+        if f.is_empty() {
+            raw
+        } else {
+            raw.into_iter()
+                .filter(|r| {
+                    r.title().to_ascii_lowercase().contains(&f)
+                        || r.subtitle().to_ascii_lowercase().contains(&f)
+                })
+                .collect()
+        }
+    }
+
+    fn set_status(&mut self, msg: impl Into<String>, is_err: bool) {
+        self.status = msg.into();
+        self.status_is_err = is_err;
+    }
+
+    fn switch_source(&mut self, src: Source) {
+        self.source = src;
+        self.sub_view = None;
+        self.filter_text.clear();
+        if src == Source::Downloads {
+            self.lists[src.index()] = list_local_downloads();
+            self.set_status(format!("{} offline", self.lists[src.index()].len()), false);
+        } else if src == Source::Queue {
+            self.set_status(format!("{} queued", self.queue.len()), false);
+        } else if src != Source::Search && self.lists[src.index()].is_empty() {
+            self.load_source(src, false);
+        } else {
+            self.set_status(format!("{} items", self.lists[src.index()].len()), false);
+        }
+        let len = self.visible_rows().len();
+        self.list_state.select((len > 0).then_some(0));
+    }
+
+    fn load_source(&mut self, src: Source, force: bool) {
+        if src == Source::Downloads {
+            self.lists[src.index()] = list_local_downloads();
+            self.set_status(format!("{} offline", self.lists[src.index()].len()), false);
+            return;
+        }
+        if src == Source::Search {
+            self.spawn_search();
+            return;
+        }
+        let Some((browse_id, prefer_col)) = src.browse_info() else {
+            return;
+        };
+        if !force && !self.lists[src.index()].is_empty() {
+            return;
+        }
+        if self.cookie.is_none() && src != Source::Home {
+            self.set_status("Sign in via mintube-music --login", true);
+            return;
+        }
+        self.busy = true;
+        self.set_status("Loading…", false);
+        let tx = self.tx.clone();
+        let vd = self.visitor_data.clone();
+        let cookie = self.cookie.clone();
+        thread::spawn(move || {
+            let t0 = Instant::now();
+            let agent = make_agent();
+            let result = fetch_browse_rows(
+                &agent,
+                browse_id,
+                vd.as_deref(),
+                cookie.as_deref(),
+                prefer_col,
+                80,
+            );
+            let _ = tx.send(BgEvent::Loaded {
+                source: src,
+                sub_title: None,
+                result,
+                ms: t0.elapsed().as_millis(),
+            });
+        });
+    }
+
+    fn open_collection(&mut self, browse_id: String, title: String) {
+        self.busy = true;
+        self.set_status("Opening…", false);
+        let tx = self.tx.clone();
+        let vd = self.visitor_data.clone();
+        let cookie = self.cookie.clone();
+        let source = self.source;
+        thread::spawn(move || {
+            let t0 = Instant::now();
+            let agent = make_agent();
+            let result =
+                fetch_browse_rows(&agent, &browse_id, vd.as_deref(), cookie.as_deref(), false, 150);
+            let _ = tx.send(BgEvent::Loaded {
+                source,
+                sub_title: Some(title),
+                result,
+                ms: t0.elapsed().as_millis(),
+            });
+        });
+    }
+
+    fn spawn_search(&mut self) {
+        let q = self.search_query.trim().to_owned();
+        if q.is_empty() {
+            return;
+        }
+        self.source = Source::Search;
+        self.sub_view = None;
+        self.filter_text.clear();
+        self.busy = true;
+        self.set_status("Searching…", false);
+        let tx = self.tx.clone();
+        let vd = self.visitor_data.clone();
+        let cookie = self.cookie.clone();
+        thread::spawn(move || {
+            let t0 = Instant::now();
+            let agent = make_agent();
+            let result = search_songs(&agent, &q, vd.as_deref(), cookie.as_deref(), 40);
+            let _ = tx.send(BgEvent::Loaded {
+                source: Source::Search,
+                sub_title: None,
+                result,
+                ms: t0.elapsed().as_millis(),
+            });
+        });
+    }
+
+    fn spawn_resolve(&self, track: Track, auto_play: bool) {
+        let tx = self.tx.clone();
+        let cookie = self.cookie.clone();
+        thread::spawn(move || {
+            let agent = make_agent();
+            let mut cache = load_cache();
+            let result = resolve_track(&agent, &mut cache, &track.id, cookie.as_deref())
+                .map(|r| (r.entry, r.api_ms, r.from_cache));
+            let _ = tx.send(BgEvent::Resolved {
+                track,
+                result,
+                auto_play,
+            });
+        });
+    }
+
+    fn spawn_lyrics(&self, track: Track) {
+        let tx = self.tx.clone();
+        let vd = self.visitor_data.clone();
+        let cookie = self.cookie.clone();
+        let id = track.id.clone();
+        thread::spawn(move || {
+            let agent = make_agent();
+            let data = fetch_lyrics_data(&agent, &track, vd.as_deref(), cookie.as_deref());
+            let _ = tx.send(BgEvent::Lyrics(id, data));
+        });
+    }
+
+    fn spawn_cover(&self, track: Track) {
+        if self.cover_sixel.as_ref().map(|(id, _, _)| id.as_str()) == Some(track.id.as_str()) {
+            return;
+        }
+        let side_px = ((self.last_art_area.width.saturating_sub(4) as u32) / 2)
+            .min(self.last_art_area.height as u32)
+            .clamp(4, 10)
+            * 20;
+        let tx = self.tx.clone();
+        thread::spawn(move || {
+            let agent = make_agent();
+            let Some(bytes) = fetch_cover_bytes(&agent, &track) else {
+                return;
+            };
+            let Some(img) = decode_to_square_rgba(&bytes, side_px) else {
+                return;
+            };
+            let hero = encode_sixel(&img, BG_RGB);
+            let mini = decode_to_square_rgba(&bytes, 20)
+                .map(|m| encode_sixel_mini(&m, BG_RGB))
+                .unwrap_or_default();
+            let _ = tx.send(BgEvent::Cover(track.id, side_px, hero, mini));
+        });
+    }
+
+    fn activate_selected(&mut self) {
+        let rows = self.visible_rows();
+        let Some(idx) = self.list_state.selected() else {
+            return;
+        };
+        let Some(row) = rows.get(idx).cloned() else {
+            return;
+        };
+        match row {
+            ListRow::Collection(c) => self.open_collection(c.browse_id, c.title),
+            ListRow::Track(track) => {
+                if self.source != Source::Queue {
+                    let tracks: Vec<Track> = rows
+                        .into_iter()
+                        .filter_map(|r| match r {
+                            ListRow::Track(t) => Some(t),
+                            ListRow::Collection(_) => None,
+                        })
+                        .collect();
+                    let pos = tracks.iter().position(|t| t.id == track.id).unwrap_or(0);
+                    self.queue = tracks;
+                    self.queue_idx = Some(pos);
+                } else {
+                    self.queue_idx = self.queue.iter().position(|t| t.id == track.id);
+                }
+                self.start_track(track);
+            }
+        }
+    }
+
+    fn start_track(&mut self, track: Track) {
+        self.current = Some(track.clone());
+        self.lyrics_track_id = Some(track.id.clone());
+        self.lyrics_lines.clear();
+        self.lyrics_synced = false;
+        self.lyrics_auto_scroll = true;
+        self.lyrics_wrapped.clear();
+        self.lyrics_wrap_w = 0;
+        self.lyrics_scroll = 0;
+        let bar_title = if track.artist.is_empty() {
+            track.title.clone()
+        } else {
+            format!("{} — {}", track.title, track.artist)
+        };
+        self.bar.set_title(&bar_title);
+
+        let local = track.local_path.clone().or_else(|| local_download_for(&track.id));
+        if let Some(p) = local {
+            self.busy = false;
+            self.stream_meta = Some(StreamMeta {
+                itag: 0,
+                api_ms: 0,
+                cached: true,
+            });
+            self.set_status("Playing offline", false);
+            self.audio.play_local(p);
+        } else {
+            self.busy = true;
+            self.set_status("Resolving…", false);
+            self.spawn_resolve(track.clone(), true);
+        }
+        self.spawn_cover(track.clone());
+        self.spawn_lyrics(track);
+
+        if let Some(next_idx) = self.next_queue_index(1) {
+            if let Some(next) = self.queue.get(next_idx).cloned() {
+                if next.local_path.is_none() && self.prefetched_for.as_deref() != Some(&next.id) {
+                    self.prefetched_for = Some(next.id.clone());
+                    self.spawn_resolve(next, false);
+                }
+            }
+        }
+    }
+
+    fn next_queue_index(&self, delta: isize) -> Option<usize> {
+        if self.queue.is_empty() {
+            return None;
+        }
+        if self.shuffle && delta > 0 && self.queue.len() > 1 {
+            let cur = self.queue_idx.unwrap_or(0);
+            let tick = std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map(|d| d.subsec_nanos() as usize)
+                .unwrap_or(1);
+            let mut next = tick % self.queue.len();
+            if next == cur {
+                next = (next + 1) % self.queue.len();
+            }
+            return Some(next);
+        }
+        let cur = self.queue_idx.unwrap_or(0) as isize;
+        let next = cur + delta;
+        if next < 0 {
+            match self.repeat {
+                RepeatMode::All => Some(self.queue.len() - 1),
+                _ => Some(0),
+            }
+        } else if next as usize >= self.queue.len() {
+            match self.repeat {
+                RepeatMode::All => Some(0),
+                _ => None,
+            }
+        } else {
+            Some(next as usize)
+        }
+    }
+
+    fn skip(&mut self, delta: isize, auto_end: bool) {
+        if auto_end && self.repeat == RepeatMode::One {
+            if let Some(t) = self.current.clone() {
+                self.start_track(t);
+            }
+            return;
+        }
+        let Some(next) = self.next_queue_index(delta) else {
+            return;
+        };
+        self.queue_idx = Some(next);
+        if self.source == Source::Queue {
+            self.list_state.select(Some(next));
+        }
+        let track = self.queue[next].clone();
+        self.start_track(track);
+    }
+
+    fn queue_selected(&mut self, play_next: bool) {
+        let rows = self.visible_rows();
+        let Some(idx) = self.list_state.selected() else {
+            return;
+        };
+        let Some(ListRow::Track(track)) = rows.get(idx).cloned() else {
+            return;
+        };
+        if play_next {
+            let at = self
+                .queue_idx
+                .map(|i| i + 1)
+                .unwrap_or(0)
+                .min(self.queue.len());
+            self.set_status(format!("Up next: {}", truncate_w(&track.title, 24)), false);
+            self.queue.insert(at, track);
+        } else {
+            self.set_status(format!("Queued: {}", truncate_w(&track.title, 24)), false);
+            self.queue.push(track);
+        }
+    }
+
+    fn download_selected(&mut self) {
+        let rows = self.visible_rows();
+        let Some(idx) = self.list_state.selected() else {
+            return;
+        };
+        let Some(ListRow::Track(track)) = rows.get(idx).cloned() else {
+            return;
+        };
+        self.busy = true;
+        self.set_status(format!("Saving {}", truncate_w(&track.title, 24)), false);
+        let tx = self.tx.clone();
+        let cookie = self.cookie.clone();
+        thread::spawn(move || {
+            let res = download_track(&track, cookie.as_deref())
+                .map(|p| p.file_name().unwrap_or_default().to_string_lossy().into_owned());
+            let _ = tx.send(BgEvent::Downloaded(res));
+        });
+    }
+
+    fn move_sel(&mut self, delta: isize) {
+        let len = self.visible_rows().len();
+        if len == 0 {
+            self.list_state.select(None);
+            return;
+        }
+        let cur = self.list_state.selected().unwrap_or(0) as isize;
+        let next = (cur + delta).clamp(0, len as isize - 1) as usize;
+        self.list_state.select(Some(next));
+    }
+
+    fn ensure_media_controls(&mut self) {
+        if self.media_attempted {
+            return;
+        }
+        #[cfg(windows)]
+        let Some(hwnd) = self.bar.hwnd() else {
+            return;
+        };
+        #[cfg(not(windows))]
+        let hwnd = None;
+        self.media_attempted = true;
+        let config = PlatformConfig {
+            dbus_name: "mintube",
+            display_name: "MinTube Music",
+            #[cfg(windows)]
+            hwnd: Some(hwnd),
+            #[cfg(not(windows))]
+            hwnd,
+        };
+        let Ok(mut controls) = MediaControls::new(config) else {
+            return;
+        };
+        let tx = self.tx.clone();
+        if controls
+            .attach(move |evt| {
+                let _ = tx.send(BgEvent::Media(evt));
+            })
+            .is_ok()
+        {
+            self.media = Some(controls);
+        }
+    }
+
+    fn sync_media_controls(&mut self) {
+        self.ensure_media_controls();
+        let snap = self.audio.snapshot();
+        let cur_id = self.current.as_ref().map(|t| t.id.clone());
+        let state_key = (cur_id.clone(), snap.playing, snap.paused, snap.duration_secs);
+        if state_key == self.last_media_state && self.tick % 40 != 0 {
+            return;
+        }
+        let Some(ref mut mc) = self.media else {
+            return;
+        };
+        if cur_id != self.last_media_state.0 || snap.duration_secs != self.last_media_state.3 {
+            if let Some(ref t) = self.current {
+                let cover_url = t
+                    .thumb_url
+                    .clone()
+                    .or_else(|| (t.id.len() == 11).then(|| format!("https://i.ytimg.com/vi/{}/hqdefault.jpg", t.id)));
+                let _ = mc.set_metadata(MediaMetadata {
+                    title: Some(&t.title),
+                    artist: (!t.artist.is_empty()).then_some(t.artist.as_str()),
+                    cover_url: cover_url.as_deref(),
+                    duration: (snap.duration_secs > 0).then(|| Duration::from_secs(snap.duration_secs)),
+                    ..Default::default()
+                });
+            }
+        }
+        let progress = Some(MediaPosition(Duration::from_secs(snap.position_secs)));
+        let pb = if !snap.playing {
+            MediaPlayback::Stopped
+        } else if snap.paused {
+            MediaPlayback::Paused { progress }
+        } else {
+            MediaPlayback::Playing { progress }
+        };
+        let _ = mc.set_playback(pb);
+        self.last_media_state = state_key;
+    }
+
+    fn handle_bg(&mut self) -> bool {
+        let mut dirty = false;
+        while let Ok(evt) = self.rx.try_recv() {
+            dirty = true;
+            match evt {
+                BgEvent::Loaded {
+                    source,
+                    sub_title,
+                    result: Ok(rows),
+                    ms,
+                } => {
+                    self.busy = false;
+                    let count = rows.len();
+                    if let Some(title) = sub_title {
+                        self.sub_view = Some(SubView { title, rows });
+                        self.list_state.select((count > 0).then_some(0));
+                    } else {
+                        self.lists[source.index()] = rows;
+                        if self.source == source && self.sub_view.is_none() {
+                            self.list_state.select((count > 0).then_some(0));
+                        }
+                    }
+                    self.set_status(format!("{count} items · {ms} ms"), false);
+                }
+                BgEvent::Loaded { result: Err(e), .. } => {
+                    self.busy = false;
+                    self.set_status(truncate_w(&e, 40), true);
+                }
+                BgEvent::Resolved {
+                    track,
+                    result: Ok((entry, api_ms, cached)),
+                    auto_play: true,
+                } => {
+                    if self.current.as_ref().map(|t| t.id.as_str()) == Some(track.id.as_str()) {
+                        self.busy = false;
+                        self.stream_meta = Some(StreamMeta {
+                            itag: entry.itag,
+                            api_ms,
+                            cached,
+                        });
+                        self.set_status(
+                            if cached {
+                                format!("cache · {}", entry.client)
+                            } else {
+                                format!("{api_ms} ms · {}", entry.client)
+                            },
+                            false,
+                        );
+                        self.audio.play(entry, api_ms);
+                    }
+                }
+                BgEvent::Resolved {
+                    result: Err(e),
+                    auto_play: true,
+                    ..
+                } => {
+                    self.busy = false;
+                    self.set_status(truncate_w(&e, 40), true);
+                }
+                BgEvent::Resolved { auto_play: false, .. } => {}
+                BgEvent::Lyrics(id, maybe_data) => {
+                    if self.lyrics_track_id.as_deref() == Some(id.as_str()) {
+                        match maybe_data {
+                            Some(data) => {
+                                self.lyrics_synced = data.synced;
+                                self.lyrics_lines = data.lines;
+                            }
+                            None => {
+                                self.lyrics_synced = false;
+                                self.lyrics_lines = vec![LyricLine {
+                                    time_ms: None,
+                                    text: "No lyrics available".to_owned(),
+                                }];
+                            }
+                        }
+                        self.lyrics_auto_scroll = true;
+                        self.lyrics_wrapped.clear();
+                        self.lyrics_wrap_w = 0;
+                        self.lyrics_scroll = 0;
+                    }
+                }
+                BgEvent::Cover(id, side_px, hero, mini) => {
+                    if !mini.is_empty() {
+                        if self.mini_sixels.len() >= 96 {
+                            self.mini_sixels.clear();
+                        }
+                        self.mini_sixels.insert(id.clone(), mini);
+                    }
+                    if self.current.as_ref().map(|t| t.id.as_str()) == Some(id.as_str()) {
+                        self.cover_sixel = Some((id, side_px, hero));
+                    }
+                }
+                BgEvent::MiniCover(id, encoded) => {
+                    if self.mini_sixels.len() >= 96 {
+                        self.mini_sixels.clear();
+                    }
+                    self.mini_sixels.insert(id, encoded);
+                }
+                BgEvent::Media(evt) => {
+                    let snap = self.audio.snapshot();
+                    match evt {
+                        MediaControlEvent::Play => {
+                            if snap.playing && snap.paused {
+                                self.audio.toggle_pause();
+                            }
+                        }
+                        MediaControlEvent::Pause => {
+                            if snap.playing && !snap.paused {
+                                self.audio.toggle_pause();
+                            }
+                        }
+                        MediaControlEvent::Toggle => {
+                            if snap.playing {
+                                self.audio.toggle_pause();
+                            } else if self.current.is_some() {
+                                if let Some(t) = self.current.clone() {
+                                    self.start_track(t);
+                                }
+                            }
+                        }
+                        MediaControlEvent::Next => self.skip(1, false),
+                        MediaControlEvent::Previous => self.skip(-1, false),
+                        MediaControlEvent::Stop => self.audio.stop(),
+                        MediaControlEvent::SetPosition(MediaPosition(dur)) => {
+                            self.audio.seek_relative(dur.as_secs() as i64 - snap.position_secs as i64);
+                        }
+                        _ => {}
+                    }
+                }
+                BgEvent::Downloaded(Ok(name)) => {
+                    self.busy = false;
+                    self.lists[Source::Downloads.index()] = list_local_downloads();
+                    self.set_status(format!("Saved {}", truncate_w(&name, 26)), false);
+                }
+                BgEvent::Downloaded(Err(e)) => {
+                    self.busy = false;
+                    self.set_status(truncate_w(&e, 40), true);
+                }
+                BgEvent::AuthChecked {
+                    status,
+                    rotated_cookie,
+                } => {
+                    if let Some(fresh) = rotated_cookie {
+                        self.cookie = Some(fresh);
+                    }
+                    if matches!(status, AuthStatus::Expired { .. }) {
+                        self.set_status("Session expired · run mintube-core login", true);
+                    }
+                    self.auth_status = status;
+                }
+            }
+        }
+
+        // Keep YouTube Music / Premium cookies fresh in the background (~12 min interval, zero WebView).
+        if self.cookie.is_some() && self.last_auth_refresh.elapsed() >= Duration::from_secs(720) {
+            self.spawn_auth_refresh(false);
+        }
+
+        let snap = self.audio.snapshot();
+        if snap.finished && snap.error.is_none() && self.current.is_some() {
+            if self.repeat == RepeatMode::One
+                || self.repeat == RepeatMode::All
+                || self
+                    .queue_idx
+                    .map(|i| i + 1 < self.queue.len())
+                    .unwrap_or(false)
+            {
+                self.skip(1, true);
+            }
+        } else if let Some(err) = snap.error {
+            self.busy = false;
+            self.set_status(truncate_w(&err, 40), true);
+            dirty = true;
+        }
+        self.sync_media_controls();
+        dirty
+    }
+}
+
+/// Truncate by real terminal display columns (handles emoji, CJK, accents).
+fn truncate_w(s: &str, max_cols: usize) -> String {
+    if max_cols == 0 {
+        return String::new();
+    }
+    if s.width() <= max_cols {
+        return s.to_owned();
+    }
+    if max_cols == 1 {
+        return "…".to_owned();
+    }
+    let budget = max_cols - 1;
+    let mut out = String::new();
+    let mut used = 0usize;
+    for ch in s.chars() {
+        let mut buf = [0u8; 4];
+        let cw = ch.encode_utf8(&mut buf).width();
+        if used + cw > budget {
+            break;
+        }
+        out.push(ch);
+        used += cw;
+    }
+    out.push('…');
+    out
+}
+
+/// Pad or truncate a string to exact terminal display columns.
+fn pad_w(s: &str, cols: usize) -> String {
+    let t = truncate_w(s, cols);
+    let w = t.width();
+    if w < cols {
+        format!("{t}{}", " ".repeat(cols - w))
+    } else {
+        t
+    }
+}
+
+fn fmt_time(secs: u64) -> String {
+    format!("{}:{:02}", secs / 60, secs % 60)
+}
+
+/// Word-wrap text to terminal display columns, preserving blank stanza lines.
+fn wrap_w(s: &str, max_cols: usize) -> Vec<String> {
+    if max_cols == 0 {
+        return vec![String::new()];
+    }
+    let trimmed = s.trim_end();
+    if trimmed.is_empty() {
+        return vec![String::new()];
+    }
+    if trimmed.width() <= max_cols {
+        return vec![trimmed.to_owned()];
+    }
+    let mut out = Vec::new();
+    let mut line = String::new();
+    let mut used = 0usize;
+    for word in trimmed.split_whitespace() {
+        let ww = word.width();
+        if used == 0 {
+            if ww <= max_cols {
+                line.push_str(word);
+                used = ww;
+            } else {
+                out.push(truncate_w(word, max_cols));
+            }
+        } else if used + 1 + ww <= max_cols {
+            line.push(' ');
+            line.push_str(word);
+            used += 1 + ww;
+        } else {
+            out.push(std::mem::take(&mut line));
+            if ww <= max_cols {
+                line.push_str(word);
+                used = ww;
+            } else {
+                out.push(truncate_w(word, max_cols));
+                used = 0;
+            }
+        }
+    }
+    if !line.is_empty() {
+        out.push(line);
+    }
+    out
+}
+
+/// Extract clean collection kind pill from YouTube Music subtitle.
+/// Find the active synced LRC line for `pos_ms` (with +250ms visual anticipation).
+fn lyrics_synced_line(lines: &[(Option<u64>, String)], pos_ms: u64) -> Option<usize> {
+    let target = pos_ms.saturating_add(250);
+    let mut best: Option<usize> = None;
+    for (i, (t, text)) in lines.iter().enumerate() {
+        if let Some(ms) = *t {
+            if ms <= target {
+                if !text.is_empty() {
+                    best = Some(i);
+                }
+            } else {
+                break;
+            }
+        }
+    }
+    best
+}
+
+/// Map a playback position to its estimated lyrics line (exact inverse of `lyrics_target_secs`).
+fn lyrics_est_line(pos_secs: u64, dur_secs: u64, total_lines: usize) -> Option<usize> {
+    (dur_secs > 0 && total_lines > 0).then(|| {
+        let ratio = pos_secs.min(dur_secs) as f64 / dur_secs as f64;
+        ((ratio * total_lines as f64).floor() as usize).min(total_lines - 1)
+    })
+}
+
+/// Target the midpoint of the clicked line's time bucket so coarse seeks stay on that exact line.
+fn lyrics_target_secs(line_idx: usize, dur_secs: u64, total_lines: usize) -> i64 {
+    if dur_secs == 0 || total_lines == 0 {
+        return 0;
+    }
+    let idx = line_idx.min(total_lines - 1);
+    (((idx as f64 + 0.5) / total_lines as f64) * dur_secs as f64).round() as i64
+}
+
+fn collection_kind(subtitle: &str) -> &'static str {
+    let head = subtitle.split('•').next().unwrap_or("").trim();
+    match head {
+        "Album" => "ALBUM",
+        "Single" => "SNGL",
+        "EP" => "EP",
+        _ => "LIST",
+    }
+}
+
+fn render_mintube_logo_mini(matte: Color) -> Vec<Line<'static>> {
+    // Clean borderless 3-bar mint mark sized to fit the narrow sidebar.
+    let c = |top: Color, bot: Color| Span::styled("▀", Style::default().fg(top).bg(bot));
+    let bar = |x: usize, y: usize| -> Color {
+        match (x, y) {
+            (0, 2) | (0, 3) => MINT_1,
+            (2, 0) | (2, 1) | (2, 2) | (2, 3) | (2, 4) | (2, 5) => MINT_2,
+            (4, 1) | (4, 2) | (4, 3) | (4, 4) => MINT_3,
+            _ => matte,
+        }
+    };
+    (0..3)
+        .map(|row| {
+            Line::from(
+                (0..5)
+                    .map(|col| c(bar(col, row * 2), bar(col, row * 2 + 1)))
+                    .collect::<Vec<_>>(),
+            )
+        })
+        .collect()
+}
+
+fn level_glyph(v: f32) -> char {
+    let idx = ((v.clamp(0.0, 1.0)) * (EQ_GLYPHS.len() - 1) as f32).round() as usize;
+    EQ_GLYPHS[idx.min(EQ_GLYPHS.len() - 1)]
+}
+
+fn eq_inline(playing: bool, paused: bool, eq: [f32; 3]) -> String {
+    if paused {
+        return "❚❚ ".to_owned();
+    }
+    if !playing {
+        return "▁▁▁".to_owned();
+    }
+    eq.iter().map(|v| level_glyph(*v)).collect()
+}
+
+fn wave_spans(wave: [f32; 16], playing: bool) -> Vec<Span<'static>> {
+    wave.iter()
+        .enumerate()
+        .map(|(i, v)| {
+            let g = if playing { level_glyph(*v) } else { '▁' };
+            let col = if !playing {
+                TRACK_COL
+            } else if i < 5 {
+                MINT_1
+            } else if i < 11 {
+                MINT_2
+            } else {
+                MINT_3
+            };
+            Span::styled(g.to_string(), Style::default().fg(col))
+        })
+        .collect()
+}
+
+fn bar_spans(pos: u64, dur: u64, width: usize, active_col: Color, bg: Color) -> Vec<Span<'static>> {
+    if width == 0 {
+        return Vec::new();
+    }
+    let filled = if dur == 0 {
+        0
+    } else {
+        ((pos.min(dur) as f64 / dur as f64) * width as f64).round() as usize
+    }
+    .min(width);
+    let mut out = Vec::with_capacity(3);
+    if filled > 0 {
+        out.push(Span::styled("━".repeat(filled), Style::default().fg(active_col).bg(bg)));
+    }
+    if filled < width {
+        out.push(Span::styled(
+            if dur == 0 { "─" } else { "●" },
+            Style::default().fg(if dur == 0 { TRACK_COL } else { MINT_3 }).bg(bg),
+        ));
+        let rest = width - filled - 1;
+        if rest > 0 {
+            out.push(Span::styled("─".repeat(rest), Style::default().fg(TRACK_COL).bg(bg)));
+        }
+    }
+    out
+}
+
+fn draw_sidebar(f: &mut ratatui::Frame, area: Rect, app: &mut App) {
+    let mut lines: Vec<Line> = Vec::new();
+    app.last_sidebar_rows.clear();
+    let iw = area.width.saturating_sub(1) as usize;
+
+    // Top logo block: crisp 3-bar MinTube pill mark + wordmark
+    if app.logo_mini.len() == 3 {
+        let mut r0 = vec![Span::styled("  ", Style::default().bg(SIDEBAR_BG))];
+        r0.extend(app.logo_mini[0].spans.iter().cloned());
+        r0.push(Span::styled(" ".repeat(iw.saturating_sub(7)), Style::default().bg(SIDEBAR_BG)));
+        lines.push(Line::from(r0));
+
+        let mut r1 = vec![Span::styled("  ", Style::default().bg(SIDEBAR_BG))];
+        r1.extend(app.logo_mini[1].spans.iter().cloned());
+        r1.push(Span::styled("  ", Style::default().bg(SIDEBAR_BG)));
+        r1.push(Span::styled(
+            "mintube",
+            Style::default()
+                .fg(FG)
+                .bg(SIDEBAR_BG)
+                .add_modifier(Modifier::BOLD),
+        ));
+        r1.push(Span::styled(" ".repeat(iw.saturating_sub(16)), Style::default().bg(SIDEBAR_BG)));
+        lines.push(Line::from(r1));
+
+        let mut r2 = vec![Span::styled("  ", Style::default().bg(SIDEBAR_BG))];
+        r2.extend(app.logo_mini[2].spans.iter().cloned());
+        r2.push(Span::styled(" ".repeat(iw.saturating_sub(7)), Style::default().bg(SIDEBAR_BG)));
+        lines.push(Line::from(r2));
+    } else {
+        lines.push(Line::from(Span::styled(" ".repeat(iw), Style::default().bg(SIDEBAR_BG))));
+        lines.push(Line::from(vec![
+            Span::styled("  ", Style::default().bg(SIDEBAR_BG)),
+            Span::styled("mintube", Style::default().fg(MINT_2).bg(SIDEBAR_BG).add_modifier(Modifier::BOLD)),
+            Span::styled(" ".repeat(iw.saturating_sub(9)), Style::default().bg(SIDEBAR_BG)),
+        ]));
+        lines.push(Line::from(Span::styled(" ".repeat(iw), Style::default().bg(SIDEBAR_BG))));
+    }
+    lines.push(Line::from(Span::styled(" ".repeat(iw), Style::default().bg(SIDEBAR_BG))));
+
+    let mut push_nav = |src: Source, lines: &mut Vec<Line>| {
+        let active = app.source == src;
+        let row_y = area.y + lines.len() as u16;
+        app.last_sidebar_rows.push((row_y, src));
+        let bg = if active { SEL_BG } else { SIDEBAR_BG };
+        let accent_bar = if active { "▎" } else { " " };
+        let icon = src.icon();
+        let name = src.name();
+        let used = 1 + 2 + icon.width() + name.width() + 3;
+        let pad = iw.saturating_sub(used);
+        lines.push(Line::from(vec![
+            Span::styled(accent_bar, Style::default().fg(MINT_2).bg(bg)),
+            Span::styled(
+                format!(" {icon} "),
+                Style::default()
+                    .fg(if active { MINT_2 } else { FG_DIM })
+                    .bg(bg),
+            ),
+            Span::styled(
+                format!("{name}{}", " ".repeat(pad)),
+                Style::default()
+                    .fg(if active { FG } else { FG_SOFT })
+                    .bg(bg)
+                    .add_modifier(if active { Modifier::BOLD } else { Modifier::empty() }),
+            ),
+            Span::styled(format!("{}  ", src.key()), Style::default().fg(FG_DIM).bg(bg)),
+        ]));
+    };
+
+    let roomy = area.height >= 28;
+    for (i, src) in SOURCES[..5].iter().enumerate() {
+        push_nav(*src, &mut lines);
+        if roomy && i < 4 {
+            lines.push(Line::from(Span::styled(" ".repeat(iw), Style::default().bg(SIDEBAR_BG))));
+        }
+    }
+    if roomy {
+        lines.push(Line::from(Span::styled(
+            format!("  {}  ", "─".repeat(iw.saturating_sub(4))),
+            Style::default().fg(LINE_COL).bg(SIDEBAR_BG),
+        )));
+    } else {
+        lines.push(Line::from(Span::styled(" ".repeat(iw), Style::default().bg(SIDEBAR_BG))));
+    }
+    for (i, src) in SOURCES[5..].iter().enumerate() {
+        push_nav(*src, &mut lines);
+        if roomy && i < 2 {
+            lines.push(Line::from(Span::styled(" ".repeat(iw), Style::default().bg(SIDEBAR_BG))));
+        }
+    }
+
+    // Bottom pinned shortcut legend
+    let footer_rows = 7u16;
+    let used = lines.len() as u16;
+    if area.height > used + footer_rows {
+        for _ in 0..(area.height - used - footer_rows) {
+            lines.push(Line::from(Span::styled(" ".repeat(iw), Style::default().bg(SIDEBAR_BG))));
+        }
+        lines.push(Line::from(Span::styled(
+            format!("  {}  ", "─".repeat(iw.saturating_sub(4))),
+            Style::default().fg(LINE_COL).bg(SIDEBAR_BG),
+        )));
+        for (lbl, k) in [
+            ("Search", "S"),
+            ("Filter", "/"),
+            ("Lyrics", "y"),
+            ("Up Next", "u"),
+            ("Help", "?"),
+        ] {
+            let gap = iw.saturating_sub(2 + lbl.len() + k.len() + 2);
+            lines.push(Line::from(vec![
+                Span::styled(format!("  {lbl}"), Style::default().fg(FG_DIM).bg(SIDEBAR_BG)),
+                Span::styled(" ".repeat(gap), Style::default().bg(SIDEBAR_BG)),
+                Span::styled(format!("{k}  "), Style::default().fg(FG_SOFT).bg(SIDEBAR_BG)),
+            ]));
+        }
+        let (auth_col, auth_txt) = match &app.auth_status {
+            AuthStatus::SignedIn {
+                is_premium: true, ..
+            } => (MINT_3, "Premium"),
+            AuthStatus::SignedIn {
+                is_premium: false, ..
+            } => (MINT_2, "Signed in"),
+            AuthStatus::Expired { .. } => (WARN, "Auth expired"),
+            AuthStatus::Guest => (FG_DIM, "Guest"),
+        };
+        lines.push(Line::from(vec![
+            Span::styled("  ● ", Style::default().fg(auth_col).bg(SIDEBAR_BG)),
+            Span::styled(auth_txt, Style::default().fg(FG_DIM).bg(SIDEBAR_BG)),
+        ]));
+    }
+
+    let widget = Paragraph::new(lines)
+        .style(Style::default().bg(SIDEBAR_BG))
+        .block(
+            Block::default()
+                .borders(Borders::RIGHT)
+                .border_style(Style::default().fg(LINE_COL)),
+        );
+    f.render_widget(widget, area);
+}
+
+fn draw_right_panel(f: &mut ratatui::Frame, area: Rect, app: &mut App, snap: &PlaybackSnapshot) {
+    let inner_x = area.x + 1;
+    let iw = area.width.saturating_sub(1);
+    let inner = Rect {
+        x: inner_x,
+        y: area.y,
+        width: iw,
+        height: area.height,
+    };
+
+    // Draw crisp left hairline border + dark fill
+    let border = Block::default()
+        .borders(Borders::LEFT)
+        .border_style(Style::default().fg(LINE_COL))
+        .style(Style::default().bg(BG));
+    f.render_widget(border, area);
+
+    let sections = Layout::default()
+        .direction(Direction::Vertical)
+        .constraints([
+            Constraint::Length(16), // Album cover (20x10) / MinTube logo + live waveform + title
+            Constraint::Length(2),  // Tab divider header (Lyrics / Up Next)
+            Constraint::Min(3),     // Lyrics or Up Next content
+        ])
+        .split(inner);
+
+    // Reserve 10 blank BG rows for crisp full-color Sixel art (cover or exact mintube.png logo).
+    let playing = snap.playing && !snap.paused;
+    let art_rows = 10u16;
+    let art_top = sections[0].y + 1;
+    app.last_art_area = Rect {
+        x: sections[0].x,
+        y: art_top,
+        width: sections[0].width,
+        height: art_rows,
+    };
+    let mut hero_lines: Vec<Line> = vec![Line::from("")];
+    for _ in 0..art_rows {
+        hero_lines.push(Line::from(""));
+    }
+    hero_lines.push(Line::from(""));
+    hero_lines.push(Line::from(wave_spans(snap.wave, playing)));
+    let iw_us = iw.saturating_sub(4) as usize;
+    if let Some(ref track) = app.current {
+        hero_lines.push(Line::from(Span::styled(
+            truncate_w(&track.title, iw_us),
+            Style::default().fg(FG).add_modifier(Modifier::BOLD),
+        )));
+        let sub = if let Some(ref m) = app.stream_meta {
+            let speed = if m.cached {
+                "cache".to_owned()
+            } else {
+                format!("{}ms", m.api_ms)
+            };
+            let codec = match m.itag {
+                140 => "AAC",
+                251 => "Opus",
+                0 => "Local",
+                _ => "Audio",
+            };
+            let suffix = format!(" · {codec} · {speed}");
+            let artist_max = iw_us.saturating_sub(suffix.len());
+            if artist_max >= 6 {
+                format!("{}{suffix}", truncate_w(&track.artist, artist_max))
+            } else {
+                format!("{codec} · {speed}")
+            }
+        } else {
+            truncate_w(&track.artist, iw_us)
+        };
+        hero_lines.push(Line::from(Span::styled(sub, Style::default().fg(FG_DIM))));
+    } else {
+        hero_lines.push(Line::from(Span::styled(
+            "MinTube Music",
+            Style::default().fg(FG).add_modifier(Modifier::BOLD),
+        )));
+        hero_lines.push(Line::from(Span::styled(
+            "pure rust · zero yt-dlp",
+            Style::default().fg(FG_DIM),
+        )));
+    }
+    f.render_widget(
+        Paragraph::new(hero_lines)
+            .alignment(Alignment::Center)
+            .style(Style::default().bg(BG)),
+        sections[0],
+    );
+
+    // Tab divider header
+    let (tab_left, hint_right) = match app.right_tab {
+        RightTab::Lyrics => (
+            if app.lyrics_synced { "Lyrics · SYNC" } else { "Lyrics" },
+            "[u] next  [y] hide",
+        ),
+        RightTab::UpNext => ("Up Next", "[u] lyrics  [y] hide"),
+    };
+    let div_w = iw.saturating_sub(4) as usize;
+    let gap = div_w.saturating_sub(tab_left.len() + hint_right.len());
+    let tab_hdr = Paragraph::new(vec![
+        Line::from(vec![
+            Span::raw("  "),
+            Span::styled(tab_left, Style::default().fg(FG).add_modifier(Modifier::BOLD)),
+            Span::raw(" ".repeat(gap)),
+            Span::styled(hint_right, Style::default().fg(FG_DIM)),
+            Span::raw("  "),
+        ]),
+        Line::from(Span::styled(
+            format!("  {}", "─".repeat(div_w)),
+            Style::default().fg(LINE_COL),
+        )),
+    ])
+    .style(Style::default().bg(BG));
+    f.render_widget(tab_hdr, sections[1]);
+
+    // Body: Lyrics (word-wrapped, mouse-scrollable, click-to-seek!) or Up Next
+    let body_w = iw.saturating_sub(4) as usize;
+    let body_h = sections[2].height as usize;
+    app.last_lyrics_area = sections[2];
+    match app.right_tab {
+        RightTab::Lyrics => {
+            if app.current.is_none() {
+                app.last_wrapped_lyrics_len = 0;
+                let mut empty = Vec::new();
+                for _ in 0..(body_h / 3) {
+                    empty.push(Line::from(""));
+                }
+                empty.push(Line::from(Span::styled(
+                    "Play a track for lyrics",
+                    Style::default().fg(FG_DIM),
+                )));
+                f.render_widget(
+                    Paragraph::new(empty)
+                        .alignment(Alignment::Center)
+                        .style(Style::default().bg(BG)),
+                    sections[2],
+                );
+            } else if app.lyrics_lines.is_empty() {
+                app.last_wrapped_lyrics_len = 0;
+                f.render_widget(
+                    Paragraph::new(vec![
+                        Line::from(""),
+                        Line::from(Span::styled("Fetching lyrics…", Style::default().fg(FG_DIM))),
+                    ])
+                    .alignment(Alignment::Center)
+                    .style(Style::default().bg(BG)),
+                    sections[2],
+                );
+            } else {
+                if app.lyrics_wrap_w != body_w || app.lyrics_wrapped.is_empty() {
+                    app.lyrics_wrapped = app
+                        .lyrics_lines
+                        .iter()
+                        .flat_map(|l| {
+                            let t = l.time_ms;
+                            wrap_w(&l.text, body_w).into_iter().map(move |w| (t, w))
+                        })
+                        .collect();
+                    app.lyrics_wrap_w = body_w;
+                }
+                let total = app.lyrics_wrapped.len();
+                app.last_wrapped_lyrics_len = total;
+                let max_scroll = total.saturating_sub(body_h);
+                // Exact LRC active line when synced; proportional estimate for unsynced YTM lyrics.
+                let active_line = if app.lyrics_synced {
+                    lyrics_synced_line(&app.lyrics_wrapped, snap.position_ms)
+                } else {
+                    lyrics_est_line(snap.position_secs, snap.duration_secs, total)
+                };
+                if app.lyrics_synced && app.lyrics_auto_scroll && snap.playing {
+                    if let Some(idx) = active_line {
+                        let desired = idx.saturating_sub(body_h / 3);
+                        app.lyrics_scroll = desired.min(max_scroll);
+                    }
+                }
+                if app.lyrics_scroll > max_scroll {
+                    app.lyrics_scroll = max_scroll;
+                }
+                let start = app.lyrics_scroll;
+                let lines: Vec<Line> = app
+                    .lyrics_wrapped
+                    .iter()
+                    .enumerate()
+                    .skip(start)
+                    .take(body_h)
+                    .map(|(idx, (_, l))| {
+                        let is_active = active_line == Some(idx) && !l.is_empty();
+                        let style = if is_active {
+                            Style::default().fg(MINT_2).add_modifier(Modifier::BOLD)
+                        } else if app.lyrics_synced && active_line.is_some_and(|a| idx < a) {
+                            Style::default().fg(FG_DIM)
+                        } else {
+                            Style::default().fg(FG_SOFT)
+                        };
+                        Line::from(Span::styled(format!("  {l}"), style))
+                    })
+                    .collect();
+                f.render_widget(Paragraph::new(lines).style(Style::default().bg(BG)), sections[2]);
+            }
+        }
+        RightTab::UpNext => {
+            let start = app.queue_idx.map(|i| i + 1).unwrap_or(0);
+            let upcoming: Vec<&Track> = app.queue.iter().skip(start).take(body_h / 2 + 1).collect();
+            if upcoming.is_empty() {
+                f.render_widget(
+                    Paragraph::new(vec![
+                        Line::from(""),
+                        Line::from(Span::styled("Queue is empty", Style::default().fg(FG_DIM))),
+                    ])
+                    .alignment(Alignment::Center)
+                    .style(Style::default().bg(BG)),
+                    sections[2],
+                );
+            } else {
+                let mut lines = Vec::new();
+                for t in upcoming {
+                    lines.push(Line::from(Span::styled(
+                        format!("  {}", truncate_w(&t.title, body_w)),
+                        Style::default().fg(FG),
+                    )));
+                    lines.push(Line::from(Span::styled(
+                        format!("  {}", truncate_w(&t.artist, body_w)),
+                        Style::default().fg(FG_DIM),
+                    )));
+                }
+                f.render_widget(Paragraph::new(lines).style(Style::default().bg(BG)), sections[2]);
+            }
+        }
+    }
+}
+
+fn draw_main(f: &mut ratatui::Frame, area: Rect, app: &mut App, visible: &[ListRow]) {
+    let show_input = app.input_mode != InputMode::None;
+    let chunks = Layout::default()
+        .direction(Direction::Vertical)
+        .constraints([
+            Constraint::Length(3),
+            Constraint::Length(if show_input { 3 } else { 0 }),
+            Constraint::Length(1),
+            Constraint::Min(3),
+        ])
+        .split(area);
+
+    let title = if let Some(ref sv) = app.sub_view {
+        format!("‹ {}", sv.title)
+    } else if app.source == Source::Search && !app.search_query.trim().is_empty() {
+        format!("Search · \"{}\"", app.search_query.trim())
+    } else {
+        app.source.name().to_owned()
+    };
+    let status_txt = if app.busy {
+        format!("{} {}", SPINNER[app.tick % SPINNER.len()], app.status)
+    } else {
+        app.status.clone()
+    };
+    let status_col = if app.status_is_err {
+        ERR
+    } else if app.busy {
+        MINT_2
+    } else {
+        FG_DIM
+    };
+    let hdr_w = chunks[0].width as usize;
+    let left_t = truncate_w(&title, hdr_w.saturating_sub(24));
+    let right_t = truncate_w(&status_txt, hdr_w.saturating_sub(left_t.width() + 6));
+    let gap = hdr_w.saturating_sub(2 + left_t.width() + right_t.width() + 2);
+    let header = Paragraph::new(vec![
+        Line::from(""),
+        Line::from(vec![
+            Span::styled(format!("  {left_t}"), Style::default().fg(FG).add_modifier(Modifier::BOLD)),
+            Span::raw(" ".repeat(gap)),
+            Span::styled(format!("{right_t}  "), Style::default().fg(status_col)),
+        ]),
+        Line::from(Span::styled(
+            format!("  {}", "─".repeat(hdr_w.saturating_sub(4))),
+            Style::default().fg(LINE_COL),
+        )),
+    ])
+    .style(Style::default().bg(BG));
+    f.render_widget(header, chunks[0]);
+
+    if show_input {
+        let (lbl, val) = match app.input_mode {
+            InputMode::Search => (" Search YouTube Music ", app.search_query.as_str()),
+            InputMode::Filter => (" Filter list ", app.filter_text.as_str()),
+            InputMode::None => ("", ""),
+        };
+        let hint = match app.input_mode {
+            InputMode::Search => " Enter search · Esc close ",
+            InputMode::Filter => " Live filter · Esc clear ",
+            InputMode::None => "",
+        };
+        let input = Paragraph::new(Line::from(vec![
+            Span::styled(" ⌕ ", Style::default().fg(MINT_2)),
+            Span::styled(val, Style::default().fg(FG)),
+            Span::styled("▍", Style::default().fg(MINT_2)),
+        ]))
+        .style(Style::default().bg(SIDEBAR_BG))
+        .block(
+            Block::default()
+                .borders(Borders::ALL)
+                .border_type(BorderType::Rounded)
+                .border_style(Style::default().fg(MINT_2))
+                .title(Span::styled(lbl, Style::default().fg(MINT_2)))
+                .title_bottom(
+                    Line::from(Span::styled(hint, Style::default().fg(FG_DIM)))
+                        .alignment(Alignment::Right),
+                ),
+        );
+        f.render_widget(input, chunks[1]);
+    }
+
+    // Exact Unicode-width column layout (prevents emoji/CJK shift)
+    let w = chunks[3].width as usize;
+    let show_minis = w >= 56;
+    app.last_show_minis = show_minis;
+    let mini_slot = if show_minis { 3usize } else { 0usize }; // 2-col Sixel miniature + 1 space
+    let lead_w = 1 + mini_slot + 5; // "▎" + "[art] " + "  1  " / "  ▶  " / "  ▸  "
+    let tail_w = 2usize; // "● " or "  "
+    let dur_w = 5usize;  // " 4:09" / "ALBUM"
+    let right_pad = 2usize;
+    let col_gap = 2usize;
+    let body_w = w.saturating_sub(lead_w + col_gap + tail_w + dur_w + right_pad);
+    let title_w = (body_w * 60 / 100).max(10);
+    let artist_w = body_w.saturating_sub(title_w).max(8);
+    let has_any_dur = visible.iter().any(|r| match r {
+        ListRow::Track(t) => !t.duration.trim().is_empty(),
+        ListRow::Collection(_) => true,
+    });
+    let hdr_right = if has_any_dur { "TIME" } else { "" };
+
+    let col_hdr = Line::from(vec![
+        Span::raw(" ".repeat(lead_w)),
+        Span::styled(pad_w("TITLE", title_w), Style::default().fg(FG_DIM)),
+        Span::raw(" ".repeat(col_gap)),
+        Span::styled(pad_w("ARTIST", artist_w), Style::default().fg(FG_DIM)),
+        Span::raw(" ".repeat(tail_w)),
+        Span::styled(format!("{:>width$}", hdr_right, width = dur_w), Style::default().fg(FG_DIM)),
+        Span::raw(" ".repeat(right_pad)),
+    ]);
+    f.render_widget(Paragraph::new(col_hdr).style(Style::default().bg(BG)), chunks[2]);
+
+    app.last_list_area = chunks[3];
+
+    if visible.is_empty() {
+        let msg = if app.busy {
+            format!("{} Loading…", SPINNER[app.tick % SPINNER.len()])
+        } else if app.source == Source::Search {
+            "Press S to search YouTube Music".to_owned()
+        } else if app.source == Source::Downloads {
+            "No downloads yet — press d on any track".to_owned()
+        } else if app.source == Source::Queue {
+            "Queue is empty — press Enter or a on a track".to_owned()
+        } else {
+            "Nothing here yet".to_owned()
+        };
+        let empty = Paragraph::new(vec![
+            Line::from(""),
+            Line::from(""),
+            Line::from(Span::styled(msg, Style::default().fg(FG_DIM))),
+        ])
+        .alignment(Alignment::Center)
+        .style(Style::default().bg(BG));
+        f.render_widget(empty, chunks[3]);
+        return;
+    }
+
+    let cur_id = app.current.as_ref().map(|c| c.id.as_str());
+    let selected = app.list_state.selected();
+    let items: Vec<ListItem> = visible
+        .iter()
+        .enumerate()
+        .map(|(i, row)| {
+            let is_sel = selected == Some(i);
+            let bg = if is_sel { SEL_BG } else { BG };
+            let bar = Span::styled(if is_sel { "▎" } else { " " }, Style::default().fg(MINT_2).bg(bg));
+            let mini_pad = Span::styled(" ".repeat(mini_slot), Style::default().bg(bg));
+            match row {
+                ListRow::Track(t) => {
+                    let is_cur = cur_id == Some(t.id.as_str());
+                    let lead = if is_cur {
+                        " ▶  ".to_owned()
+                    } else {
+                        format!("{:>2}  ", i + 1)
+                    };
+                    let lead_col = if is_cur { MINT_2 } else { FG_DIM };
+                    let title_col = if is_cur { MINT_2 } else { FG };
+                    let dl = if t.local_path.is_some() { "● " } else { "  " };
+                    let dur_txt = if t.duration.trim().is_empty() {
+                        "—"
+                    } else {
+                        t.duration.as_str()
+                    };
+                    ListItem::new(Line::from(vec![
+                        bar,
+                        mini_pad,
+                        Span::styled(format!(" {lead}"), Style::default().fg(lead_col).bg(bg)),
+                        Span::styled(
+                            pad_w(&t.title, title_w),
+                            Style::default()
+                                .fg(title_col)
+                                .bg(bg)
+                                .add_modifier(if is_cur || is_sel { Modifier::BOLD } else { Modifier::empty() }),
+                        ),
+                        Span::styled(" ".repeat(col_gap), Style::default().bg(bg)),
+                        Span::styled(pad_w(&t.artist, artist_w), Style::default().fg(FG_SOFT).bg(bg)),
+                        Span::styled(dl, Style::default().fg(MINT_2).bg(bg)),
+                        Span::styled(format!("{:>width$}", dur_txt, width = dur_w), Style::default().fg(FG_DIM).bg(bg)),
+                        Span::styled(" ".repeat(right_pad), Style::default().bg(bg)),
+                    ]))
+                }
+                ListRow::Collection(c) => {
+                    let kind = collection_kind(&c.subtitle);
+                    let clean_sub = c
+                        .subtitle
+                        .split_once(" • ")
+                        .filter(|(h, _)| matches!(*h, "Album" | "Single" | "EP"))
+                        .map(|(_, rest)| rest)
+                        .unwrap_or(&c.subtitle);
+                    ListItem::new(Line::from(vec![
+                        bar,
+                        mini_pad,
+                        Span::styled("  ▸  ", Style::default().fg(MINT_2).bg(bg)),
+                        Span::styled(
+                            pad_w(&c.title, title_w),
+                            Style::default().fg(FG).bg(bg).add_modifier(Modifier::BOLD),
+                        ),
+                        Span::styled(" ".repeat(col_gap), Style::default().bg(bg)),
+                        Span::styled(pad_w(clean_sub, artist_w), Style::default().fg(FG_SOFT).bg(bg)),
+                        Span::styled("  ", Style::default().bg(bg)),
+                        Span::styled(format!("{:>width$}", kind, width = dur_w), Style::default().fg(FG_DIM).bg(bg)),
+                        Span::styled(" ".repeat(right_pad), Style::default().bg(bg)),
+                    ]))
+                }
+            }
+        })
+        .collect();
+
+    f.render_stateful_widget(List::new(items).style(Style::default().bg(BG)), chunks[3], &mut app.list_state);
+}
+
+fn draw_player_dock(
+    f: &mut ratatui::Frame,
+    area: Rect,
+    app: &mut App,
+    right_panel_w: Option<u16>,
+    snap: &PlaybackSnapshot,
+) {
+    let playing = snap.playing && !snap.paused;
+    let paused = snap.playing && snap.paused;
+    let w = area.width as usize;
+
+    // Row 0: crisp hairline divider with exact ┴ junctions matching vertical borders
+    let mut div_chars = vec!['─'; w];
+    let left_j = SIDEBAR_WIDTH.saturating_sub(1) as usize;
+    if left_j < w {
+        div_chars[left_j] = '┴';
+    }
+    if let Some(rw) = right_panel_w {
+        let right_j = w.saturating_sub(rw as usize);
+        if right_j < w && right_j > left_j {
+            div_chars[right_j] = '┴';
+        }
+    }
+    let div_str: String = div_chars.into_iter().collect();
+    let divider = Line::from(Span::styled(div_str, Style::default().fg(LINE_COL).bg(DOCK_BG)));
+
+    // Row 1: Now playing + live 3-band equalizer on left, pills + hover-scrollable volume on right
+    let eq = eq_inline(playing, paused, snap.eq);
+    let (now_title, now_artist) = app
+        .current
+        .as_ref()
+        .map(|t| (t.title.as_str(), t.artist.as_str()))
+        .unwrap_or(("Nothing playing", ""));
+
+    let mut badges = String::new();
+    if app.shuffle {
+        badges.push_str("SHF  ");
+    }
+    match app.repeat {
+        RepeatMode::All => badges.push_str("RPT  "),
+        RepeatMode::One => badges.push_str("RPT1  "),
+        RepeatMode::Off => {}
+    }
+    let vol_cells = 8usize;
+    let vol_filled = if snap.muted {
+        0
+    } else {
+        ((snap.volume_pct as f64 / 100.0) * vol_cells as f64).round() as usize
+    }
+    .min(vol_cells);
+    let vol_pct = if snap.muted {
+        "MUTE".to_owned()
+    } else {
+        format!("{:>3}%", snap.volume_pct)
+    };
+    let vol_part_w = vol_pct.len() + 1 + vol_cells + 2;
+    let right_w = badges.len() + vol_part_w;
+    app.last_volume_area = Rect {
+        x: area.x + (w.saturating_sub(vol_part_w + 3)) as u16,
+        y: area.y + 1,
+        width: (vol_part_w + 3) as u16,
+        height: 1,
+    };
+    let left_budget = w.saturating_sub(right_w + 10);
+    let t_trunc = truncate_w(now_title, (left_budget * 60 / 100).max(12));
+    let a_trunc = if now_artist.is_empty() {
+        String::new()
+    } else {
+        truncate_w(now_artist, left_budget.saturating_sub(t_trunc.width() + 4))
+    };
+    let sep = if a_trunc.is_empty() { "" } else { "  ·  " };
+    let left_w = 2 + eq.width() + 2 + t_trunc.width() + sep.width() + a_trunc.width();
+    let gap = w.saturating_sub(left_w + right_w);
+    let vol_txt_col = if app.volume_hovered { FG } else { FG_DIM };
+    let vol_bar_col = if snap.muted {
+        FG_DIM
+    } else if app.volume_hovered {
+        MINT_3
+    } else {
+        MINT_2
+    };
+
+    let line1 = Line::from(vec![
+        Span::styled(
+            format!("  {eq}  "),
+            Style::default()
+                .fg(if playing { MINT_2 } else { FG_DIM })
+                .bg(DOCK_BG),
+        ),
+        Span::styled(
+            t_trunc,
+            Style::default()
+                .fg(if app.current.is_some() { FG } else { FG_SOFT })
+                .bg(DOCK_BG)
+                .add_modifier(Modifier::BOLD),
+        ),
+        Span::styled(format!("{sep}{a_trunc}"), Style::default().fg(FG_SOFT).bg(DOCK_BG)),
+        Span::styled(" ".repeat(gap), Style::default().bg(DOCK_BG)),
+        Span::styled(badges, Style::default().fg(WARN).bg(DOCK_BG).add_modifier(Modifier::BOLD)),
+        Span::styled(format!("{vol_pct} "), Style::default().fg(vol_txt_col).bg(DOCK_BG)),
+        Span::styled("█".repeat(vol_filled), Style::default().fg(vol_bar_col).bg(DOCK_BG)),
+        Span::styled("█".repeat(vol_cells - vol_filled), Style::default().fg(TRACK_COL).bg(DOCK_BG)),
+        Span::styled("  ", Style::default().bg(DOCK_BG)),
+    ]);
+
+    // Row 2: Exact edge-to-edge clickable progress bar (never wraps!)
+    let left_t = fmt_time(snap.position_secs);
+    let right_t = fmt_time(snap.duration_secs);
+    let bar_w = w.saturating_sub(2 + left_t.len() + 2 + 2 + right_t.len() + 2);
+    app.last_progress_area = Rect {
+        x: area.x + (2 + left_t.len() + 2) as u16,
+        y: area.y + 2,
+        width: bar_w as u16,
+        height: 1,
+    };
+    let mut line2 = vec![Span::styled(format!("  {left_t}  "), Style::default().fg(FG_SOFT).bg(DOCK_BG))];
+    line2.extend(bar_spans(snap.position_secs, snap.duration_secs, bar_w, MINT_2, DOCK_BG));
+    line2.push(Span::styled(format!("  {right_t}  "), Style::default().fg(FG_DIM).bg(DOCK_BG)));
+
+    let dock = Paragraph::new(vec![divider, line1, Line::from(line2)]).style(Style::default().bg(DOCK_BG));
+    f.render_widget(dock, area);
+}
+
+fn draw_help(f: &mut ratatui::Frame, area: Rect) {
+    let pw = 62.min(area.width);
+    let ph = 15.min(area.height);
+    let popup = Rect {
+        x: area.width.saturating_sub(pw) / 2,
+        y: area.height.saturating_sub(ph) / 2,
+        width: pw,
+        height: ph,
+    };
+    f.render_widget(Clear, popup);
+    let row = |k1: &'static str, d1: &'static str, k2: &'static str, d2: &'static str| {
+        Line::from(vec![
+            Span::styled(format!("  {k1:<10}"), Style::default().fg(MINT_2).add_modifier(Modifier::BOLD)),
+            Span::styled(format!("{d1:<18}"), Style::default().fg(FG_SOFT)),
+            Span::styled(format!("{k2:<10}"), Style::default().fg(MINT_2).add_modifier(Modifier::BOLD)),
+            Span::styled(d2, Style::default().fg(FG_SOFT)),
+        ])
+    };
+    let help = Paragraph::new(vec![
+        Line::from(""),
+        row("1-8", "Switch source", "Space", "Play / Pause"),
+        row("Tab", "Next source", "n / p", "Next / Prev track"),
+        row("j / k", "Move down / up", "f / b", "Seek +5s / -5s"),
+        row("g / G", "Top / Bottom", "+ / -", "Volume up / down"),
+        row("Enter/l", "Play / Open", "m", "Mute toggle"),
+        row("Esc/h", "Back", "s / r", "Shuffle / Repeat"),
+        row("S / /", "Search / Filter", "a / e / C", "Queue ops"),
+        row("y / u", "Lyrics / Up Next", "d", "Save offline"),
+        row("[ / ]", "Scroll lyrics", "L", "Refresh view"),
+        Line::from(""),
+        Line::from(Span::styled("  Press any key to close", Style::default().fg(FG_DIM))),
+    ])
+    .style(Style::default().bg(SIDEBAR_BG))
+    .block(
+        Block::default()
+            .borders(Borders::ALL)
+            .border_type(BorderType::Rounded)
+            .border_style(Style::default().fg(MINT_2))
+            .title(Span::styled(" Keyboard Shortcuts ", Style::default().fg(FG).add_modifier(Modifier::BOLD))),
+    );
+    f.render_widget(help, popup);
+}
+
+pub fn run() -> io::Result<()> {
+    enable_raw_mode()?;
+    let mut stdout = io::stdout();
+    execute!(stdout, EnterAlternateScreen, EnableMouseCapture)?;
+    // Enable SGR any-motion tracking so hovering the volume slider lights up cleanly.
+    let _ = stdout.write_all(b"\x1b[?1003h");
+    let _ = stdout.flush();
+    let backend = CrosstermBackend::new(stdout);
+    let mut terminal = Terminal::new(backend)?;
+
+    let mut app = App::new();
+    let res = (|| -> io::Result<()> {
+        let mut needs_draw = true;
+        loop {
+            if app.handle_bg() {
+                needs_draw = true;
+            }
+            let snap = app.audio.snapshot();
+            let active_anim = (snap.playing && !snap.paused) || app.busy;
+            if needs_draw || active_anim {
+                needs_draw = false;
+                let visible = app.visible_rows();
+                let mut drew_right = false;
+                let mut term_area = Rect::default();
+                terminal.draw(|f| {
+                    let area = f.area();
+                    term_area = area;
+                    let root = Layout::default()
+                        .direction(Direction::Vertical)
+                        .constraints([Constraint::Min(8), Constraint::Length(3)])
+                        .split(area);
+
+                    let right_w = if app.show_right && area.width >= 118 {
+                        Some(if area.width >= 134 { 36 } else { RIGHT_PANEL_WIDTH })
+                    } else {
+                        None
+                    };
+                    let body = if let Some(rw) = right_w {
+                        Layout::default()
+                            .direction(Direction::Horizontal)
+                            .constraints([
+                                Constraint::Length(SIDEBAR_WIDTH),
+                                Constraint::Min(30),
+                                Constraint::Length(rw),
+                            ])
+                            .split(root[0])
+                    } else {
+                        Layout::default()
+                            .direction(Direction::Horizontal)
+                            .constraints([Constraint::Length(SIDEBAR_WIDTH), Constraint::Min(24)])
+                            .split(root[0])
+                    };
+
+                    draw_sidebar(f, body[0], &mut app);
+                    draw_main(f, body[1], &mut app, &visible);
+                    if right_w.is_some() {
+                        drew_right = true;
+                        draw_right_panel(f, body[2], &mut app, &snap);
+                    }
+                    draw_player_dock(f, root[1], &mut app, right_w, &snap);
+
+                    if app.show_help {
+                        draw_help(f, area);
+                    }
+                })?;
+
+                // Emit full-color Sixel album art / exact MinTube logo only when changed (zero flicker).
+                if drew_right && !app.show_help && term_area.width > 0 && term_area.height > 0 {
+                    let art = app.last_art_area;
+                    let max_cells_w = art.width.saturating_sub(4) as u32;
+                    let max_cells_h = art.height as u32;
+                    let target_cells = (max_cells_w / 2).min(max_cells_h).clamp(4, 10);
+                    let side_px = target_cells * 20;
+                    let art_cols = (side_px / 10) as u16;
+                    let art_rows_used = (side_px / 20) as u16;
+                    let cur_key = app
+                        .current
+                        .as_ref()
+                        .filter(|t| app.cover_sixel.as_ref().map(|(id, _, _)| id.as_str()) == Some(t.id.as_str()))
+                        .map(|t| t.id.clone())
+                        .unwrap_or_else(|| "__logo__".to_owned());
+                    let full_key = (cur_key.clone(), art, side_px);
+                    if app.last_sixel_key.as_ref() != Some(&full_key) {
+                        let sixel_data = if cur_key == "__logo__" {
+                            if app.logo_sixel.as_ref().map(|(s, _)| *s) != Some(side_px) {
+                                app.logo_sixel = decode_to_square_rgba(LOGO_BYTES, side_px)
+                                    .map(|im| (side_px, encode_sixel(&im, BG_RGB)));
+                            }
+                            app.logo_sixel.as_ref().map(|(_, d)| d.clone())
+                        } else {
+                            app.cover_sixel.as_ref().map(|(_, _, d)| d.clone())
+                        };
+                        if let Some(sixel_data) = sixel_data {
+                            let col = art.x + art.width.saturating_sub(art_cols) / 2 + 1;
+                            let row = art.y + art.height.saturating_sub(art_rows_used) / 2 + 1;
+                            let out = terminal.backend_mut();
+                            let blank = " ".repeat(art.width as usize);
+                            for dy in 0..art.height {
+                                let _ = write!(out, "\x1b[{};{}H\x1b[48;2;19;17;21m{blank}", art.y + dy + 1, art.x + 1);
+                            }
+                            let _ = write!(out, "\x1b7\x1b[{row};{col}H{sixel_data}\x1b8");
+                            let _ = out.flush();
+                        }
+                        app.last_sixel_key = Some(full_key);
+                    }
+                } else if app.last_sixel_key.take().is_some() {
+                    let _ = terminal.clear();
+                }
+
+                // Blit 20x20 Sixel album miniatures (2x1 cells each) beside visible picker rows.
+                if app.last_show_minis && !app.show_help && !visible.is_empty() && app.last_list_area.height > 0 {
+                    let la = app.last_list_area;
+                    let mini_col = la.x + 2;
+                    let offset = app.list_state.offset();
+                    let mut active_rows = HashSet::new();
+                    let mut buf_out = String::new();
+                    for dy in 0..la.height {
+                        let idx = offset + dy as usize;
+                        let row_y = la.y + dy + 1;
+                        let Some(item) = visible.get(idx) else {
+                            if let Some((old_col, _, _, _)) = app.last_mini_rows.remove(&row_y) {
+                                use std::fmt::Write as _;
+                                let _ = write!(buf_out, "\x1b[{row_y};{old_col}H\x1b[48;2;19;17;21m  ");
+                            }
+                            continue;
+                        };
+                        let (id, thumb) = match item {
+                            ListRow::Track(t) => (&t.id, t.thumb_url.as_deref()),
+                            ListRow::Collection(c) => (&c.browse_id, c.thumb_url.as_deref()),
+                        };
+                        let is_sel = app.list_state.selected() == Some(idx);
+                        let is_cur = app.current.as_ref().map(|t| t.id.as_str()) == Some(id.as_str());
+                        active_rows.insert(row_y);
+                        if let Some(mini) = app.mini_sixels.get(id) {
+                            let key_same = app
+                                .last_mini_rows
+                                .get(&row_y)
+                                .map(|(c, oid, sel, cur)| *c == mini_col && oid == id && *sel == is_sel && *cur == is_cur)
+                                .unwrap_or(false);
+                            if !key_same {
+                                use std::fmt::Write as _;
+                                let _ = write!(buf_out, "\x1b[{row_y};{mini_col}H{mini}");
+                                app.last_mini_rows.insert(row_y, (mini_col, id.clone(), is_sel, is_cur));
+                            }
+                        } else {
+                            if let Some((old_col, _, _, _)) = app.last_mini_rows.remove(&row_y) {
+                                use std::fmt::Write as _;
+                                let _ = write!(buf_out, "\x1b[{row_y};{old_col}H\x1b[48;2;19;17;21m  ");
+                            }
+                            if (thumb.is_some() || id.len() == 11) && app.mini_requested.insert(id.clone()) {
+                                let _ = app.mini_tx.send((id.clone(), thumb.map(str::to_owned)));
+                            }
+                        }
+                    }
+                    let stale: Vec<u16> = app
+                        .last_mini_rows
+                        .keys()
+                        .copied()
+                        .filter(|r| !active_rows.contains(r))
+                        .collect();
+                    for r in stale {
+                        if let Some((old_col, _, _, _)) = app.last_mini_rows.remove(&r) {
+                            use std::fmt::Write as _;
+                            let _ = write!(buf_out, "\x1b[{r};{old_col}H\x1b[48;2;19;17;21m  ");
+                        }
+                    }
+                    if !buf_out.is_empty() {
+                        let out = terminal.backend_mut();
+                        let _ = write!(out, "\x1b7{buf_out}\x1b8");
+                        let _ = out.flush();
+                    }
+                } else if !app.last_mini_rows.is_empty() {
+                    app.last_mini_rows.clear();
+                }
+            }
+
+            let poll_ms = if active_anim { 65 } else { 250 };
+            if event::poll(Duration::from_millis(poll_ms))? {
+                needs_draw = true;
+                let visible = app.visible_rows();
+                match event::read()? {
+                    Event::Key(key) if key.kind == KeyEventKind::Press => {
+                        if app.show_help {
+                            app.show_help = false;
+                            continue;
+                        }
+                        if app.input_mode != InputMode::None {
+                            match key.code {
+                                KeyCode::Esc => {
+                                    if app.input_mode == InputMode::Filter {
+                                        app.filter_text.clear();
+                                    }
+                                    app.input_mode = InputMode::None;
+                                }
+                                KeyCode::Enter => {
+                                    let mode = app.input_mode;
+                                    app.input_mode = InputMode::None;
+                                    if mode == InputMode::Search {
+                                        app.spawn_search();
+                                    }
+                                }
+                                KeyCode::Backspace => match app.input_mode {
+                                    InputMode::Search => {
+                                        app.search_query.pop();
+                                    }
+                                    InputMode::Filter => {
+                                        app.filter_text.pop();
+                                        app.list_state.select(Some(0));
+                                    }
+                                    InputMode::None => {}
+                                },
+                                KeyCode::Char(c) => match app.input_mode {
+                                    InputMode::Search => app.search_query.push(c),
+                                    InputMode::Filter => {
+                                        app.filter_text.push(c);
+                                        app.list_state.select(Some(0));
+                                    }
+                                    InputMode::None => {}
+                                },
+                                _ => {}
+                            }
+                            continue;
+                        }
+                        match key.code {
+                            KeyCode::Char('q') => break,
+                            KeyCode::Char('c') if key.modifiers.contains(KeyModifiers::CONTROL) => break,
+                            KeyCode::Char('?') => app.show_help = true,
+                            KeyCode::Char('1') => app.switch_source(Source::Home),
+                            KeyCode::Char('2') => app.switch_source(Source::Playlists),
+                            KeyCode::Char('3') => app.switch_source(Source::Fav),
+                            KeyCode::Char('4') => app.switch_source(Source::Albums),
+                            KeyCode::Char('5') => app.switch_source(Source::Artists),
+                            KeyCode::Char('6') => app.switch_source(Source::Search),
+                            KeyCode::Char('7') => app.switch_source(Source::Queue),
+                            KeyCode::Char('8') => app.switch_source(Source::Downloads),
+                            KeyCode::Tab => {
+                                let i = (app.source.index() + 1) % SOURCES.len();
+                                app.switch_source(SOURCES[i]);
+                            }
+                            KeyCode::BackTab => {
+                                let i = (app.source.index() + SOURCES.len() - 1) % SOURCES.len();
+                                app.switch_source(SOURCES[i]);
+                            }
+                            KeyCode::Char('S') => app.input_mode = InputMode::Search,
+                            KeyCode::Char('/') => app.input_mode = InputMode::Filter,
+                            KeyCode::Char('y') => app.show_right = !app.show_right,
+                            KeyCode::Char('u') => {
+                                app.right_tab = match app.right_tab {
+                                    RightTab::Lyrics => RightTab::UpNext,
+                                    RightTab::UpNext => RightTab::Lyrics,
+                                };
+                            }
+                            KeyCode::Char(']') => {
+                                let max_s = app
+                                    .last_wrapped_lyrics_len
+                                    .saturating_sub(app.last_lyrics_area.height as usize);
+                                app.lyrics_scroll = (app.lyrics_scroll + 2).min(max_s);
+                                app.lyrics_auto_scroll = false;
+                            }
+                            KeyCode::Char('[') => {
+                                app.lyrics_scroll = app.lyrics_scroll.saturating_sub(2);
+                                app.lyrics_auto_scroll = false;
+                            }
+                            KeyCode::Esc | KeyCode::Backspace | KeyCode::Char('h') => {
+                                if app.sub_view.take().is_some() {
+                                    app.list_state.select(Some(0));
+                                }
+                            }
+                            KeyCode::Char('j') | KeyCode::Down => app.move_sel(1),
+                            KeyCode::Char('k') | KeyCode::Up => app.move_sel(-1),
+                            KeyCode::Char('g') => app.list_state.select((!visible.is_empty()).then_some(0)),
+                            KeyCode::Char('G') => app.list_state.select(visible.len().checked_sub(1)),
+                            KeyCode::Enter | KeyCode::Char('l') => app.activate_selected(),
+                            KeyCode::Char(' ') => app.audio.toggle_pause(),
+                            KeyCode::Char('n') => app.skip(1, false),
+                            KeyCode::Char('p') => app.skip(-1, false),
+                            KeyCode::Char('f') => app.audio.seek_relative(5),
+                            KeyCode::Char('b') => app.audio.seek_relative(-5),
+                            KeyCode::Char('+') | KeyCode::Char('=') => {
+                                save_volume_pct(app.audio.adjust_volume(5));
+                            }
+                            KeyCode::Char('-') => {
+                                save_volume_pct(app.audio.adjust_volume(-5));
+                            }
+                            KeyCode::Char('m') => app.audio.toggle_mute(),
+                            KeyCode::Char('a') => app.queue_selected(false),
+                            KeyCode::Char('e') => app.queue_selected(true),
+                            KeyCode::Char('C') => {
+                                app.queue.clear();
+                                app.queue_idx = None;
+                                app.set_status("Queue cleared", false);
+                            }
+                            KeyCode::Char('s') => {
+                                app.shuffle = !app.shuffle;
+                                app.set_status(
+                                    if app.shuffle { "Shuffle on" } else { "Shuffle off" },
+                                    false,
+                                );
+                            }
+                            KeyCode::Char('r') => {
+                                app.repeat = match app.repeat {
+                                    RepeatMode::Off => RepeatMode::All,
+                                    RepeatMode::All => RepeatMode::One,
+                                    RepeatMode::One => RepeatMode::Off,
+                                };
+                            }
+                            KeyCode::Char('L') => app.load_source(app.source, true),
+                            KeyCode::Char('d') => app.download_selected(),
+                            _ => {}
+                        }
+                    }
+                    Event::Resize(_, _) => {
+                        app.last_sixel_key = None;
+                        app.last_mini_rows.clear();
+                    }
+                    Event::Mouse(me) => {
+                        let va = app.last_volume_area;
+                        let lya = app.last_lyrics_area;
+                        let over_vol = me.row == va.y && me.column >= va.x && me.column < va.x + va.width;
+                        let over_lyrics = app.show_right
+                            && app.right_tab == RightTab::Lyrics
+                            && app.last_wrapped_lyrics_len > 0
+                            && me.column >= lya.x
+                            && me.column < lya.x + lya.width
+                            && me.row >= lya.y
+                            && me.row < lya.y + lya.height;
+                        app.volume_hovered = over_vol;
+                        match me.kind {
+                        MouseEventKind::Moved => {}
+                        MouseEventKind::ScrollDown => {
+                            if over_vol {
+                                save_volume_pct(app.audio.adjust_volume(-5));
+                            } else if over_lyrics {
+                                let max_s = app.last_wrapped_lyrics_len.saturating_sub(lya.height as usize);
+                                app.lyrics_scroll = (app.lyrics_scroll + 3).min(max_s);
+                                app.lyrics_auto_scroll = false;
+                            } else {
+                                app.move_sel(3);
+                            }
+                        }
+                        MouseEventKind::ScrollUp => {
+                            if over_vol {
+                                save_volume_pct(app.audio.adjust_volume(5));
+                            } else if over_lyrics {
+                                app.lyrics_scroll = app.lyrics_scroll.saturating_sub(3);
+                                app.lyrics_auto_scroll = false;
+                            } else {
+                                app.move_sel(-3);
+                            }
+                        }
+                        MouseEventKind::Down(MouseButton::Left) => {
+                            let pa = app.last_progress_area;
+                            let la = app.last_list_area;
+                            if over_lyrics {
+                                let snap = app.audio.snapshot();
+                                if snap.duration_secs > 0 && app.last_wrapped_lyrics_len > 0 {
+                                    let clicked = (app.lyrics_scroll + (me.row - lya.y) as usize)
+                                        .min(app.last_wrapped_lyrics_len.saturating_sub(1));
+                                    let target = if app.lyrics_synced {
+                                        app.lyrics_wrapped
+                                            .get(clicked)
+                                            .and_then(|(ms, _)| *ms)
+                                            .map(|ms| (ms / 1000) as i64)
+                                            .unwrap_or_else(|| {
+                                                lyrics_target_secs(
+                                                    clicked,
+                                                    snap.duration_secs,
+                                                    app.last_wrapped_lyrics_len,
+                                                )
+                                            })
+                                    } else {
+                                        lyrics_target_secs(
+                                            clicked,
+                                            snap.duration_secs,
+                                            app.last_wrapped_lyrics_len,
+                                        )
+                                    };
+                                    app.lyrics_auto_scroll = true;
+                                    app.audio.seek_relative(target - snap.position_secs as i64);
+                                }
+                            } else if me.row == pa.y
+                                && me.column >= pa.x
+                                && me.column < pa.x + pa.width
+                                && pa.width > 0
+                            {
+                                let snap = app.audio.snapshot();
+                                if snap.duration_secs > 0 {
+                                    let ratio = (me.column - pa.x) as f64 / pa.width as f64;
+                                    let target = (ratio * snap.duration_secs as f64) as i64;
+                                    app.audio.seek_relative(target - snap.position_secs as i64);
+                                }
+                            } else if let Some(&(_, src)) = app
+                                .last_sidebar_rows
+                                .iter()
+                                .find(|(y, _)| *y == me.row && me.column < SIDEBAR_WIDTH)
+                            {
+                                app.switch_source(src);
+                            } else if me.column >= la.x
+                                && me.column < la.x + la.width
+                                && me.row >= la.y
+                                && me.row < la.y + la.height
+                            {
+                                let clicked = app.list_state.offset() + (me.row - la.y) as usize;
+                                if clicked < visible.len() {
+                                    if app.list_state.selected() == Some(clicked) {
+                                        app.activate_selected();
+                                    } else {
+                                        app.list_state.select(Some(clicked));
+                                    }
+                                }
+                            }
+                        }
+                        MouseEventKind::Down(MouseButton::Right) => {
+                            let la = app.last_list_area;
+                            if me.column >= la.x
+                                && me.column < la.x + la.width
+                                && me.row >= la.y
+                                && me.row < la.y + la.height
+                            {
+                                let clicked = app.list_state.offset() + (me.row - la.y) as usize;
+                                if clicked < visible.len() {
+                                    app.list_state.select(Some(clicked));
+                                    app.queue_selected(false);
+                                }
+                            }
+                        }
+                        _ => {}
+                    }
+                    },
+                    _ => {}
+                }
+            }
+            app.tick = app.tick.wrapping_add(1);
+            // Re-blit once after startup in case Windows Terminal dropped the first Sixel frame during --focus chrome setup.
+            if app.tick == 15 {
+                app.last_sixel_key = None;
+                app.last_mini_rows.clear();
+            }
+        }
+        Ok(())
+    })();
+
+    app.audio.stop();
+    drop(app.media);
+    drop(app.bar);
+    let _ = disable_raw_mode();
+    let _ = terminal.backend_mut().write_all(b"\x1b[?1003l");
+    let _ = terminal.backend_mut().flush();
+    let _ = execute!(terminal.backend_mut(), LeaveAlternateScreen, DisableMouseCapture);
+    let _ = terminal.show_cursor();
+    res
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn layout_helpers_handle_wrapping_emoji_and_kinds() {
+        assert_eq!(truncate_w("Gym Hardstyle 2026 💪 Top 100", 24).width() <= 24, true);
+        let wrapped = wrap_w("Don't wanna see your face, you better disappear", 24);
+        assert!(wrapped.len() >= 2);
+        assert!(wrapped.iter().all(|l| l.width() <= 24));
+        assert_eq!(wrap_w("   ", 24), vec![""]);
+        assert_eq!(collection_kind("Album • Justice"), "ALBUM");
+        assert_eq!(collection_kind("Single • Onni"), "SNGL");
+        assert_eq!(collection_kind("EP • South Arcade"), "EP");
+        assert_eq!(collection_kind("Lucas • 22 tracks"), "LIST");
+        for idx in 0..80 {
+            let t = lyrics_target_secs(idx, 258, 80) as u64;
+            assert_eq!(lyrics_est_line(t, 258, 80), Some(idx));
+        }
+        let synced = vec![
+            (Some(10_000), "first".to_owned()),
+            (Some(20_000), "second".to_owned()),
+            (Some(25_000), "".to_owned()),
+            (Some(30_000), "third".to_owned()),
+        ];
+        assert_eq!(lyrics_synced_line(&synced, 5_000), None);
+        assert_eq!(lyrics_synced_line(&synced, 10_000), Some(0));
+        assert_eq!(lyrics_synced_line(&synced, 19_800), Some(1));
+        assert_eq!(lyrics_synced_line(&synced, 26_000), Some(1));
+        assert_eq!(lyrics_synced_line(&synced, 35_000), Some(3));
+    }
+}
+
