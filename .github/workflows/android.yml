@@ -4,13 +4,6 @@ on:
   push:
     tags:
       - "android-v*"
-  pull_request:
-    branches: [main]
-    paths:
-      - "android/**"
-      - "mintube-core/src/auth.rs"
-      - "mintube-core/src/innertube.rs"
-      - ".github/workflows/android.yml"
   workflow_dispatch:
 
 permissions:

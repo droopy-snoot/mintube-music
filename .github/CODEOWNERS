@@ -1,0 +1,18 @@
+# Track ownership for parallel multi-agent work
+# (See CONTRIBUTING.md for branch prefixes and git worktree rules.)
+
+* @droopy-snoot
+
+# Android track (Claude)
+/android/ @droopy-snoot
+/fastlane/ @droopy-snoot
+/packaging/fdroid/ @droopy-snoot
+/.github/workflows/android.yml @droopy-snoot
+
+# Desktop / Core / KDE / Arch tracks (Gemini)
+/mintube-core/ @droopy-snoot
+/src/ @droopy-snoot
+/scripts/ @droopy-snoot
+/packaging/ @droopy-snoot
+/.github/workflows/ci.yml @droopy-snoot
+/.github/workflows/release.yml @droopy-snoot
