@@ -1,6 +1,6 @@
-use std::collections::VecDeque;
+use std::collections::{HashMap, VecDeque};
 use std::fs::File;
-use std::io::{self, Read, Seek, SeekFrom};
+use std::io::{self, Cursor, Read, Seek, SeekFrom};
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
 use std::sync::{Arc, Condvar, Mutex};
@@ -18,7 +18,7 @@ use symphonia::core::meta::MetadataOptions;
 use symphonia::core::probe::Hint;
 use symphonia::core::units::Time;
 
-use crate::innertube::CachedUrl;
+use crate::innertube::{fetch_hls_segments, strip_id3v2, CachedUrl};
 
 const FIRST_CHUNK_BYTES: u64 = 64 * 1024;
 const NEXT_CHUNK_BYTES: u64 = 256 * 1024;
@@ -37,6 +37,7 @@ struct SharedBuffer {
     desired_offset: Option<u64>,
     eof: bool,
     failed: bool,
+    fail_reason: Option<String>,
 }
 
 impl SharedBuffer {
@@ -67,6 +68,7 @@ impl SharedBuffer {
         self.data.clear();
         self.eof = false;
         self.failed = false;
+        self.fail_reason = None;
         self.desired_offset = Some(offset);
     }
 }
@@ -384,6 +386,7 @@ fn spawn_downloader(
             desired_offset: None,
             eof: false,
             failed: false,
+            fail_reason: None,
         }),
         Condvar::new(),
     ));
@@ -496,6 +499,7 @@ fn spawn_downloader(
                 let mut guard = lock.lock().unwrap_or_else(|e| e.into_inner());
                 if guard.generation == my_gen {
                     guard.failed = true;
+                    guard.fail_reason = Some(format!("stream HTTP {status}"));
                     cv.notify_all();
                 }
                 continue;
@@ -703,6 +707,16 @@ fn run_remote_playback(
     cancel: Arc<AtomicBool>,
     shared: Arc<AudioShared>,
 ) -> Result<(), String> {
+    if let Some(hls_url) = stream.hls_url {
+        return run_hls_playback(
+            hls_url,
+            stream.user_agent,
+            stream.duration_secs,
+            resolve_ms,
+            cancel,
+            shared,
+        );
+    }
     let t_start = Instant::now();
     let http_buf = spawn_downloader(
         stream.url,
@@ -710,6 +724,7 @@ fn run_remote_playback(
         stream.content_length,
         Arc::clone(&cancel),
     );
+    let err_buf = Arc::clone(&http_buf);
     let source = HttpProgressiveSource {
         shared: http_buf,
         pos: 0,
@@ -718,12 +733,450 @@ fn run_remote_playback(
     let mut hint = Hint::new();
     if stream.mime.contains("mp4") {
         hint.with_extension("m4a");
+    } else if stream.mime.contains("aac") {
+        hint.with_extension("aac");
     } else if stream.mime.contains("mpeg") {
         hint.with_extension("mp3");
     } else if stream.mime.contains("ogg") {
         hint.with_extension("ogg");
     }
-    decode_and_play(Box::new(source), hint, resolve_ms, t_start, cancel, shared)
+    decode_and_play(Box::new(source), hint, resolve_ms, t_start, cancel, shared).map_err(|e| {
+        if let Some(reason) = err_buf
+            .0
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .fail_reason
+            .clone()
+        {
+            reason
+        } else {
+            e
+        }
+    })
+}
+
+struct HlsPrefetchState {
+    cur_seg: usize,
+    cached: HashMap<usize, Vec<u8>>,
+    error: Option<String>,
+}
+
+fn run_hls_playback(
+    hls_url: String,
+    user_agent: String,
+    duration_secs: Option<u64>,
+    resolve_ms: u128,
+    cancel: Arc<AtomicBool>,
+    shared: Arc<AudioShared>,
+) -> Result<(), String> {
+    let t_start = Instant::now();
+    let init_agent = crate::http::Client::new();
+    let segments = fetch_hls_segments(&init_agent, &hls_url, &user_agent)?;
+    if cancel.load(Ordering::Relaxed) {
+        return Ok(());
+    }
+
+    let mut seg_starts_ms = Vec::with_capacity(segments.len() + 1);
+    let mut cum_secs = 0.0_f64;
+    seg_starts_ms.push(0u64);
+    for seg in &segments {
+        cum_secs += seg.duration_secs;
+        seg_starts_ms.push((cum_secs * 1000.0).round() as u64);
+    }
+    let total_dur_ms = seg_starts_ms
+        .last()
+        .copied()
+        .unwrap_or(0)
+        .max(duration_secs.unwrap_or(0) * 1000);
+    shared.dur_ms.store(total_dur_ms, Ordering::Relaxed);
+
+    let prefetch = Arc::new((
+        Mutex::new(HlsPrefetchState {
+            cur_seg: 0,
+            cached: HashMap::new(),
+            error: None,
+        }),
+        Condvar::new(),
+    ));
+
+    let pf_state = Arc::clone(&prefetch);
+    let pf_cancel = Arc::clone(&cancel);
+    let pf_segs = segments.clone();
+    let pf_ua = user_agent.clone();
+    thread::spawn(move || {
+        let agent = crate::http::Client::new();
+        const LOOKAHEAD: usize = 3;
+        loop {
+            if pf_cancel.load(Ordering::Relaxed) {
+                break;
+            }
+            let next_idx = {
+                let (lock, cv) = &*pf_state;
+                let mut g = lock.lock().unwrap_or_else(|e| e.into_inner());
+                loop {
+                    if pf_cancel.load(Ordering::Relaxed) {
+                        return;
+                    }
+                    let cur = g.cur_seg;
+                    g.cached.retain(|&k, _| k >= cur && k < cur + LOOKAHEAD + 1);
+                    let end = (cur + LOOKAHEAD).min(pf_segs.len());
+                    if let Some(missing) = (cur..end).find(|i| !g.cached.contains_key(i)) {
+                        break missing;
+                    }
+                    let (ng, _) = cv
+                        .wait_timeout(g, Duration::from_millis(120))
+                        .unwrap_or_else(|e| e.into_inner());
+                    g = ng;
+                }
+            };
+
+            let seg_url = &pf_segs[next_idx].url;
+            let mut fetched: Result<Vec<u8>, String> = Err("segment fetch failed".to_owned());
+            for attempt in 0..2 {
+                if pf_cancel.load(Ordering::Relaxed) {
+                    return;
+                }
+                match agent.get(seg_url).set("User-Agent", &pf_ua).call() {
+                    Ok(resp) => {
+                        let status = resp.status();
+                        if status >= 400 {
+                            fetched = Err(format!("HLS segment HTTP {status}"));
+                            if attempt == 0 && (status == 429 || status >= 500) {
+                                thread::sleep(Duration::from_millis(250));
+                                continue;
+                            }
+                            break;
+                        }
+                        let mut raw = Vec::new();
+                        match resp.into_reader().read_to_end(&mut raw) {
+                            Ok(_) => {
+                                let adts = strip_id3v2(&raw).to_vec();
+                                fetched = Ok(adts);
+                                break;
+                            }
+                            Err(e) => {
+                                fetched = Err(format!("HLS read failed: {e}"));
+                                if attempt == 0 {
+                                    thread::sleep(Duration::from_millis(250));
+                                    continue;
+                                }
+                            }
+                        }
+                    }
+                    Err(e) => {
+                        fetched = Err(e);
+                        if attempt == 0 {
+                            thread::sleep(Duration::from_millis(250));
+                            continue;
+                        }
+                    }
+                }
+            }
+
+            let (lock, cv) = &*pf_state;
+            let mut g = lock.lock().unwrap_or_else(|e| e.into_inner());
+            match fetched {
+                Ok(bytes) => {
+                    if next_idx >= g.cur_seg && next_idx < g.cur_seg + LOOKAHEAD + 1 {
+                        g.cached.insert(next_idx, bytes);
+                    }
+                }
+                Err(e) => {
+                    if next_idx == g.cur_seg {
+                        g.error = Some(e);
+                    }
+                }
+            }
+            cv.notify_all();
+        }
+    });
+
+    let pcm: Arc<(Mutex<VecDeque<f32>>, Condvar)> =
+        Arc::new((Mutex::new(VecDeque::with_capacity(PREBUFFER_MAX_SAMPLES)), Condvar::new()));
+    let device_lost = Arc::new(AtomicBool::new(false));
+    let (first_stream, mut out_rate, mut out_channels, mut active_dev) =
+        open_default_output(&pcm, &shared, &device_lost)?;
+    let mut cpal_stream = Some(first_stream);
+    let mut stream_paused = shared.paused.load(Ordering::Relaxed);
+    let mut last_dev_check = Instant::now();
+    let mut sample_buf: Option<SampleBuffer<f32>> = None;
+    let mut recorded_first = false;
+
+    let mut seg_idx: usize = 0;
+    let mut skip_ms: u64 = 0;
+
+    let locate_seg = |target_ms: u64| -> (usize, u64) {
+        let idx = seg_starts_ms
+            .partition_point(|&s| s <= target_ms)
+            .saturating_sub(1)
+            .min(segments.len().saturating_sub(1));
+        let start = seg_starts_ms[idx];
+        (idx, target_ms.saturating_sub(start))
+    };
+
+    while seg_idx < segments.len() && !cancel.load(Ordering::Relaxed) {
+        // Apply pending seek before fetching next segment
+        if let Some(delta) = shared
+            .pending_seek_secs
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .take()
+        {
+            let cur_ms = shared.pos_ms.load(Ordering::Relaxed) as i64;
+            let target_ms = (cur_ms + delta * 1000).clamp(0, total_dur_ms as i64) as u64;
+            let (ns, nskip) = locate_seg(target_ms);
+            seg_idx = ns;
+            skip_ms = nskip;
+            pcm.0.lock().unwrap_or_else(|e| e.into_inner()).clear();
+            shared.pos_ms.store(target_ms, Ordering::Relaxed);
+            let (lock, cv) = &*prefetch;
+            let mut g = lock.lock().unwrap_or_else(|e| e.into_inner());
+            g.cur_seg = seg_idx;
+            g.error = None;
+            cv.notify_all();
+        }
+
+        // Wait for current segment bytes from prefetcher
+        let seg_bytes = loop {
+            if cancel.load(Ordering::Relaxed) {
+                return Ok(());
+            }
+            if shared
+                .pending_seek_secs
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .is_some()
+            {
+                break None;
+            }
+            let (lock, cv) = &*prefetch;
+            let mut g = lock.lock().unwrap_or_else(|e| e.into_inner());
+            if let Some(bytes) = g.cached.remove(&seg_idx) {
+                g.cur_seg = seg_idx + 1;
+                cv.notify_all();
+                break Some(bytes);
+            }
+            if let Some(err) = g.error.take() {
+                return Err(err);
+            }
+            let (ng, _) = cv
+                .wait_timeout(g, Duration::from_millis(50))
+                .unwrap_or_else(|e| e.into_inner());
+            drop(ng);
+        };
+        let Some(seg_bytes) = seg_bytes else {
+            continue;
+        };
+        if seg_bytes.is_empty() {
+            seg_idx += 1;
+            skip_ms = 0;
+            continue;
+        }
+
+        let mss = MediaSourceStream::new(Box::new(Cursor::new(seg_bytes)), Default::default());
+        let mut hint = Hint::new();
+        hint.with_extension("aac");
+        let probed = symphonia::default::get_probe()
+            .format(
+                &hint,
+                mss,
+                &FormatOptions {
+                    enable_gapless: true,
+                    ..Default::default()
+                },
+                &MetadataOptions::default(),
+            )
+            .map_err(|e| format!("HLS probe failed: {e}"))?;
+        let mut format = probed.format;
+        let track = format
+            .default_track()
+            .ok_or_else(|| "no audio track in HLS segment".to_owned())?;
+        let track_id = track.id;
+        let codec_params = track.codec_params.clone();
+        let time_base = codec_params.time_base;
+        let mut decoder = symphonia::default::get_codecs()
+            .make(&codec_params, &DecoderOptions::default())
+            .map_err(|e| format!("decoder init failed: {e}"))?;
+
+        let seg_start_ms = seg_starts_ms[seg_idx];
+        let mut decoded_frames_in_seg: u64 = 0;
+        let mut jumped_by_seek = false;
+
+        while !cancel.load(Ordering::Relaxed) {
+            let want_paused = shared.paused.load(Ordering::Relaxed);
+            if want_paused != stream_paused {
+                stream_paused = want_paused;
+                if want_paused {
+                    if let Some(ref s) = cpal_stream {
+                        let _ = s.pause();
+                    }
+                    update_meter(&shared, [0.0; 3], 0.0);
+                } else {
+                    let cur_dev = cpal::default_host()
+                        .default_output_device()
+                        .and_then(|d| d.name().ok())
+                        .unwrap_or_default();
+                    if cpal_stream.is_none()
+                        || device_lost.load(Ordering::Relaxed)
+                        || (!cur_dev.is_empty() && cur_dev != active_dev)
+                    {
+                        drop(cpal_stream.take());
+                        pcm.0.lock().unwrap_or_else(|e| e.into_inner()).clear();
+                        let (ns, nr, nc, nn) = open_default_output(&pcm, &shared, &device_lost)?;
+                        cpal_stream = Some(ns);
+                        out_rate = nr;
+                        out_channels = nc;
+                        active_dev = nn;
+                    } else if let Some(ref s) = cpal_stream {
+                        let _ = s.play();
+                    }
+                }
+            }
+            if want_paused {
+                thread::sleep(Duration::from_millis(40));
+                continue;
+            }
+            if cpal_stream.is_none()
+                || device_lost.load(Ordering::Relaxed)
+                || last_dev_check.elapsed() >= Duration::from_millis(1500)
+            {
+                last_dev_check = Instant::now();
+                let cur_dev = cpal::default_host()
+                    .default_output_device()
+                    .and_then(|d| d.name().ok())
+                    .unwrap_or_default();
+                if cpal_stream.is_none()
+                    || device_lost.load(Ordering::Relaxed)
+                    || (!cur_dev.is_empty() && cur_dev != active_dev)
+                {
+                    drop(cpal_stream.take());
+                    pcm.0.lock().unwrap_or_else(|e| e.into_inner()).clear();
+                    if let Ok((ns, nr, nc, nn)) = open_default_output(&pcm, &shared, &device_lost) {
+                        cpal_stream = Some(ns);
+                        out_rate = nr;
+                        out_channels = nc;
+                        active_dev = nn;
+                        stream_paused = false;
+                    } else {
+                        thread::sleep(Duration::from_millis(120));
+                        continue;
+                    }
+                }
+            }
+            if let Some(delta) = shared
+                .pending_seek_secs
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .take()
+            {
+                let cur_ms = shared.pos_ms.load(Ordering::Relaxed) as i64;
+                let target_ms = (cur_ms + delta * 1000).clamp(0, total_dur_ms as i64) as u64;
+                let (ns, nskip) = locate_seg(target_ms);
+                seg_idx = ns;
+                skip_ms = nskip;
+                pcm.0.lock().unwrap_or_else(|e| e.into_inner()).clear();
+                shared.pos_ms.store(target_ms, Ordering::Relaxed);
+                let (lock, cv) = &*prefetch;
+                let mut g = lock.lock().unwrap_or_else(|e| e.into_inner());
+                g.cur_seg = seg_idx;
+                g.error = None;
+                cv.notify_all();
+                jumped_by_seek = true;
+                break;
+            }
+
+            let packet = match format.next_packet() {
+                Ok(p) => p,
+                Err(SymphError::IoError(e)) if e.kind() == io::ErrorKind::UnexpectedEof => break,
+                Err(SymphError::ResetRequired) => {
+                    decoder.reset();
+                    continue;
+                }
+                Err(_) => break,
+            };
+            if packet.track_id() != track_id {
+                continue;
+            }
+            let decoded = match decoder.decode(&packet) {
+                Ok(d) => d,
+                Err(SymphError::DecodeError(_)) => continue,
+                Err(_) => break,
+            };
+            let spec = *decoded.spec();
+            let src_rate = spec.rate.max(1);
+            let src_ch = spec.channels.count().max(1);
+            let frames = decoded.frames() as u64;
+
+            let rel_ms = if let Some(tb) = time_base {
+                let ts = tb.calc_time(packet.ts());
+                ts.seconds * 1000 + (ts.frac * 1000.0) as u64
+            } else {
+                decoded_frames_in_seg * 1000 / src_rate as u64
+            };
+            decoded_frames_in_seg += frames;
+
+            if rel_ms < skip_ms {
+                continue;
+            }
+            shared
+                .pos_ms
+                .store((seg_start_ms + rel_ms).min(total_dur_ms), Ordering::Relaxed);
+
+            let buf = sample_buf.get_or_insert_with(|| SampleBuffer::new(decoded.capacity() as u64, spec));
+            if buf.capacity() < decoded.frames() * src_ch {
+                *buf = SampleBuffer::new(decoded.capacity() as u64, spec);
+            }
+            buf.copy_interleaved_ref(decoded);
+            let src = buf.samples();
+
+            let src_frames = src.len() / src_ch;
+            let out_frames = if src_rate == out_rate {
+                src_frames
+            } else {
+                ((src_frames as u64 * out_rate as u64) / src_rate as u64) as usize
+            };
+
+            let (lock, cv) = &*pcm;
+            let mut q = lock.lock().unwrap_or_else(|e| e.into_inner());
+            while q.len() >= PREBUFFER_MAX_SAMPLES && !cancel.load(Ordering::Relaxed) {
+                let (g, _) = cv
+                    .wait_timeout(q, Duration::from_millis(20))
+                    .unwrap_or_else(|e| e.into_inner());
+                q = g;
+            }
+            for of in 0..out_frames {
+                let sf_f = if src_rate == out_rate {
+                    of as f64
+                } else {
+                    of as f64 * (src_rate as f64 / out_rate as f64)
+                };
+                let sf = (sf_f as usize).min(src_frames.saturating_sub(1));
+                for oc in 0..out_channels {
+                    let sc = oc.min(src_ch - 1);
+                    q.push_back(src[sf * src_ch + sc]);
+                }
+            }
+            if !recorded_first && !q.is_empty() {
+                recorded_first = true;
+                let total_ms = resolve_ms as u64 + t_start.elapsed().as_millis() as u64;
+                shared.first_audio_ms.store(total_ms, Ordering::Relaxed);
+            }
+        }
+
+        if !jumped_by_seek {
+            seg_idx += 1;
+            skip_ms = 0;
+        }
+    }
+
+    while !cancel.load(Ordering::Relaxed) {
+        let len = pcm.0.lock().unwrap_or_else(|e| e.into_inner()).len();
+        if len == 0 {
+            break;
+        }
+        thread::sleep(Duration::from_millis(40));
+    }
+    Ok(())
 }
 
 fn run_local_playback(
@@ -973,6 +1426,7 @@ mod tests {
             desired_offset: None,
             eof: false,
             failed: false,
+            fail_reason: None,
         };
         buf.trim_behind_cursor();
         assert_eq!(buf.base, 900 * 1024 - WINDOW_BACK_BYTES);

@@ -26,7 +26,8 @@ use unicode_width::UnicodeWidthStr;
 
 use crate::audio::{AudioEngine, PlaybackSnapshot};
 use crate::auth::{
-    check_auth_status, delete_cookie, rotate_cookies, save_cookie, AuthStatus, RotateResult,
+    check_auth_status, delete_cookie, fetch_account_profiles, rotate_cookies, save_cookie,
+    save_selected_profile, AccountProfile, AuthStatus, RotateResult, SelectedProfile,
 };
 use crate::bar::BarHandle;
 use crate::browser_login::open_incognito_music;
@@ -205,6 +206,7 @@ enum BgEvent {
         cookie: String,
         status: AuthStatus,
     },
+    ProfilesLoaded(Result<Vec<AccountProfile>, String>),
 }
 
 struct App {
@@ -221,6 +223,10 @@ struct App {
     auth_hovered: bool,
     last_login_btns: [Rect; 4], // [Open Browser, Paste & Sign In, Refresh, Sign Out]
     last_login_close: Rect,
+    profiles: Vec<AccountProfile>,
+    profile_cursor: usize,
+    profiles_loading: bool,
+    last_profile_rows: Vec<(u16, usize)>,
     show_right: bool,
     right_tab: RightTab,
     lyrics_track_id: Option<String>,
@@ -335,6 +341,10 @@ impl App {
             auth_hovered: false,
             last_login_btns: [Rect::default(); 4],
             last_login_close: Rect::default(),
+            profiles: Vec::new(),
+            profile_cursor: 0,
+            profiles_loading: false,
+            last_profile_rows: Vec::new(),
             show_right: true,
             right_tab: RightTab::Lyrics,
             lyrics_track_id: None,
@@ -449,9 +459,86 @@ impl App {
         self.show_login = true;
         self.last_sixel_key = None;
         self.last_mini_rows.clear();
+        if self.cookie.is_some() {
+            self.spawn_fetch_profiles();
+        }
         if self.login_msg.is_empty() {
-            self.login_msg = "Click [1] Browser, sign in, copy Cookie header, then Paste & Sign In.".to_owned();
+            self.login_msg = if self.cookie.is_some() {
+                "Select a profile (↑/↓ + Enter or click), or manage cookies below.".to_owned()
+            } else {
+                "Click [1] Browser, sign in, copy Cookie header, then Paste & Sign In.".to_owned()
+            };
             self.login_err = false;
+        }
+    }
+
+    fn spawn_fetch_profiles(&mut self) {
+        let Some(cookie) = self.cookie.clone() else {
+            return;
+        };
+        if self.profiles_loading {
+            return;
+        }
+        self.profiles_loading = true;
+        let tx = self.tx.clone();
+        let vd = self.visitor_data.clone();
+        let agent = Arc::clone(&self.http_client);
+        thread::spawn(move || {
+            let res = fetch_account_profiles(
+                &agent,
+                &cookie,
+                vd.as_deref(),
+                CLIENTS[3].user_agent,
+                CLIENTS[3].client_id,
+                CLIENTS[3].version,
+            );
+            let _ = tx.send(BgEvent::ProfilesLoaded(res));
+        });
+    }
+
+    fn switch_profile_to(&mut self, idx: usize) {
+        let Some(prof) = self.profiles.get(idx).cloned() else {
+            return;
+        };
+        let sel = SelectedProfile {
+            page_id: prof.page_id.clone(),
+            authuser: prof.authuser.clone(),
+            name: Some(prof.name.clone()),
+        };
+        match save_selected_profile(&sel) {
+            Ok(_) => {
+                for (i, p) in self.profiles.iter_mut().enumerate() {
+                    p.is_selected = i == idx;
+                }
+                self.profile_cursor = idx;
+                self.login_err = false;
+                self.login_busy = true;
+                self.login_msg = format!("Switched to {} · loading library…", prof.name);
+                self.set_status(format!("Profile: {}", prof.name), false);
+                self.sub_view = None;
+                for src in [
+                    Source::Home,
+                    Source::Playlists,
+                    Source::Fav,
+                    Source::Albums,
+                    Source::Artists,
+                ] {
+                    self.lists[src.index()].clear();
+                }
+                self.spawn_auth_refresh(false);
+                if matches!(
+                    self.source,
+                    Source::Home | Source::Playlists | Source::Fav | Source::Albums | Source::Artists
+                ) {
+                    self.load_source(self.source, true);
+                } else {
+                    self.load_source(Source::Home, true);
+                }
+            }
+            Err(e) => {
+                self.login_err = true;
+                self.login_msg = e;
+            }
         }
     }
 
@@ -526,6 +613,9 @@ impl App {
             Ok(_) => {
                 self.cookie = None;
                 self.auth_status = AuthStatus::Guest;
+                self.profiles.clear();
+                self.profile_cursor = 0;
+                self.profiles_loading = false;
                 self.login_err = false;
                 self.login_msg = "Signed out. Saved cookies removed.".to_owned();
                 self.set_status("Signed out", false);
@@ -1195,11 +1285,27 @@ impl App {
                         };
                         self.login_msg = label;
                         self.set_status("Signed in", false);
+                        self.spawn_fetch_profiles();
                         self.load_source(Source::Home, true);
                         self.switch_source(Source::Home);
                     } else {
                         self.login_err = true;
                         self.login_msg = "Cookie saved, but YouTube rejected it. Copy Cookie again.".to_owned();
+                    }
+                }
+                BgEvent::ProfilesLoaded(Ok(list)) => {
+                    self.profiles_loading = false;
+                    if let Some(sel_idx) = list.iter().position(|p| p.is_selected) {
+                        self.profile_cursor = sel_idx;
+                    } else {
+                        self.profile_cursor = 0;
+                    }
+                    self.profiles = list;
+                }
+                BgEvent::ProfilesLoaded(Err(e)) => {
+                    self.profiles_loading = false;
+                    if self.show_login && self.profiles.is_empty() {
+                        self.login_msg = format!("Could not load profiles: {}", truncate_w(&e, 42));
                     }
                 }
             }
@@ -1672,7 +1778,7 @@ fn draw_right_panel(f: &mut ratatui::Frame, area: Rect, app: &mut App, snap: &Pl
                 format!("{}ms", m.api_ms)
             };
             let codec = match m.itag {
-                140 => "AAC",
+                140 | 234 | 233 => "AAC",
                 251 => "Opus",
                 0 => "Local",
                 _ => "Audio",
@@ -2281,8 +2387,19 @@ fn draw_help(f: &mut ratatui::Frame, area: Rect) {
 }
 
 fn draw_login_modal(f: &mut ratatui::Frame, area: Rect, app: &mut App) {
+    let signed_in = app.cookie.is_some();
+    let max_prof_rows = if signed_in {
+        app.profiles.len().clamp(1, 6)
+    } else {
+        0
+    };
+    let desired_h: u16 = if signed_in {
+        (14 + max_prof_rows as u16).min(22)
+    } else {
+        19
+    };
     let pw = 76.min(area.width.saturating_sub(2));
-    let ph = 19.min(area.height.saturating_sub(2));
+    let ph = desired_h.min(area.height.saturating_sub(2));
     let popup = Rect {
         x: area.width.saturating_sub(pw) / 2,
         y: area.height.saturating_sub(ph) / 2,
@@ -2292,7 +2409,6 @@ fn draw_login_modal(f: &mut ratatui::Frame, area: Rect, app: &mut App) {
     f.render_widget(Clear, popup);
 
     let inner_w = pw.saturating_sub(4) as usize;
-    let signed_in = app.cookie.is_some();
     let (badge_col, badge_txt) = match &app.auth_status {
         AuthStatus::SignedIn {
             account_name,
@@ -2329,12 +2445,13 @@ fn draw_login_modal(f: &mut ratatui::Frame, area: Rect, app: &mut App) {
     };
 
     let btn_open = " [1] ↗ Browser ";
-    let btn_paste = " [2] Paste & Sign In ";
+    let btn_paste = if signed_in { " [2] Paste Cookie " } else { " [2] Paste & Sign In " };
     let btn_refresh = " [r] Refresh ";
     let btn_out = " [x] Out ";
     let btn_close = " [Esc] Close ";
 
-    let lines = vec![
+    app.last_profile_rows.clear();
+    let mut lines: Vec<Line> = vec![
         Line::from(""),
         Line::from(Span::styled(
             format!("  {}", truncate_w(&badge_txt, inner_w)),
@@ -2344,88 +2461,157 @@ fn draw_login_modal(f: &mut ratatui::Frame, area: Rect, app: &mut App) {
             format!("  {}", "─".repeat(inner_w.saturating_sub(2))),
             Style::default().fg(LINE_COL),
         )),
-        Line::from(vec![
-            Span::styled("  STEP 1  ", Style::default().fg(MINT_2).add_modifier(Modifier::BOLD)),
-            Span::styled("Click ", Style::default().fg(FG_SOFT)),
-            Span::styled("[1] ↗ Browser", Style::default().fg(FG).add_modifier(Modifier::BOLD)),
-            Span::styled(" & sign in to music.youtube.com", Style::default().fg(FG_SOFT)),
-        ]),
-        Line::from(""),
-        Line::from(vec![
-            Span::styled("  STEP 2  ", Style::default().fg(MINT_2).add_modifier(Modifier::BOLD)),
-            Span::styled("In that browser window, copy your Cookie header:", Style::default().fg(FG)),
-        ]),
-        Line::from(vec![
-            Span::styled("          1. Press ", Style::default().fg(FG_SOFT)),
-            Span::styled("F12", Style::default().fg(MINT_3).add_modifier(Modifier::BOLD)),
-            Span::styled(" → click ", Style::default().fg(FG_SOFT)),
-            Span::styled("Network", Style::default().fg(MINT_3).add_modifier(Modifier::BOLD)),
-            Span::styled(" → press ", Style::default().fg(FG_SOFT)),
-            Span::styled("F5", Style::default().fg(MINT_3).add_modifier(Modifier::BOLD)),
-            Span::styled(" to reload", Style::default().fg(FG_SOFT)),
-        ]),
-        Line::from(vec![
-            Span::styled("          2. Click any ", Style::default().fg(FG_SOFT)),
-            Span::styled("music.youtube.com", Style::default().fg(FG).add_modifier(Modifier::BOLD)),
-            Span::styled(" request → ", Style::default().fg(FG_SOFT)),
-            Span::styled("Headers", Style::default().fg(MINT_3).add_modifier(Modifier::BOLD)),
-        ]),
-        Line::from(vec![
-            Span::styled("          3. Right-click ", Style::default().fg(FG_SOFT)),
-            Span::styled("Cookie", Style::default().fg(MINT_3).add_modifier(Modifier::BOLD)),
-            Span::styled(" (under Request Headers) → ", Style::default().fg(FG_SOFT)),
-            Span::styled("Copy Value", Style::default().fg(FG).add_modifier(Modifier::BOLD)),
-        ]),
-        Line::from(Span::styled(
-            "          4. Close the private window WITHOUT signing out",
-            Style::default().fg(FG_DIM),
-        )),
-        Line::from(""),
-        Line::from(vec![
-            Span::styled("  STEP 3  ", Style::default().fg(MINT_2).add_modifier(Modifier::BOLD)),
-            Span::styled("Click ", Style::default().fg(FG_SOFT)),
-            Span::styled("Paste & Sign In", Style::default().fg(FG).add_modifier(Modifier::BOLD)),
-            Span::styled(" (clipboard is cleared right after save)", Style::default().fg(FG_DIM)),
-        ]),
-        Line::from(""),
-        Line::from(Span::styled(
-            format!("  {}", truncate_w(&format!("{msg_prefix}{}", app.login_msg), inner_w)),
-            Style::default().fg(msg_col),
-        )),
-        Line::from(""),
-        Line::from(vec![
-            Span::raw("  "),
-            Span::styled(
-                btn_open,
-                Style::default()
-                    .fg(BG)
-                    .bg(MINT_2)
-                    .add_modifier(Modifier::BOLD),
-            ),
-            Span::raw("  "),
-            Span::styled(
-                btn_paste,
-                Style::default()
-                    .fg(FG)
-                    .bg(SEL_BG)
-                    .add_modifier(Modifier::BOLD),
-            ),
-            Span::raw("  "),
-            Span::styled(
-                if signed_in { btn_refresh } else { "" },
-                Style::default().fg(FG_SOFT).bg(DOCK_BG),
-            ),
-            Span::raw(if signed_in { "  " } else { "" }),
-            Span::styled(
-                if signed_in { btn_out } else { "" },
-                Style::default().fg(ERR).bg(DOCK_BG),
-            ),
-            Span::raw("  "),
-            Span::styled(btn_close, Style::default().fg(FG_DIM).bg(SIDEBAR_BG)),
-        ]),
     ];
 
-    let btn_row_y = popup.y + 1 + 15;
+    if signed_in {
+        lines.push(Line::from(vec![
+            Span::styled("  PROFILES  ", Style::default().fg(MINT_2).add_modifier(Modifier::BOLD)),
+            Span::styled("↑/↓ + Enter or click to switch channel / Brand Account", Style::default().fg(FG_DIM)),
+        ]));
+        if app.profiles_loading && app.profiles.is_empty() {
+            lines.push(Line::from(Span::styled(
+                format!("  {} Loading account profiles…", SPINNER[app.tick % SPINNER.len()]),
+                Style::default().fg(FG_SOFT),
+            )));
+        } else if app.profiles.is_empty() {
+            lines.push(Line::from(Span::styled(
+                "  No alternate profiles returned (press [r] to refresh).",
+                Style::default().fg(FG_DIM),
+            )));
+        } else {
+            let total = app.profiles.len();
+            let win = max_prof_rows.min(total);
+            let start = if app.profile_cursor >= win {
+                (app.profile_cursor + 1).saturating_sub(win)
+            } else {
+                0
+            };
+            for idx in start..(start + win) {
+                let p = &app.profiles[idx];
+                let row_y = popup.y + 1 + lines.len() as u16;
+                app.last_profile_rows.push((row_y, idx));
+                let is_cur = idx == app.profile_cursor;
+                let bg = if is_cur { SEL_BG } else { SIDEBAR_BG };
+                let bar = if is_cur { "▎" } else { " " };
+                let dot = if p.is_selected { "●" } else { "○" };
+                let dot_col = if p.is_selected { MINT_3 } else { FG_DIM };
+                let mut meta = String::new();
+                if !p.handle.is_empty() {
+                    meta.push_str("  ");
+                    meta.push_str(&p.handle);
+                }
+                if !p.byline.is_empty() {
+                    meta.push_str(" · ");
+                    meta.push_str(&p.byline);
+                }
+                let label = format!("{}. {}{}", idx + 1, p.name, meta);
+                lines.push(Line::from(vec![
+                    Span::raw("  "),
+                    Span::styled(bar, Style::default().fg(MINT_2).bg(bg)),
+                    Span::styled(format!(" {dot} "), Style::default().fg(dot_col).bg(bg)),
+                    Span::styled(
+                        pad_w(&label, inner_w.saturating_sub(7)),
+                        Style::default()
+                            .fg(if p.is_selected { MINT_3 } else if is_cur { FG } else { FG_SOFT })
+                            .bg(bg)
+                            .add_modifier(if p.is_selected || is_cur { Modifier::BOLD } else { Modifier::empty() }),
+                    ),
+                ]));
+            }
+        }
+        lines.push(Line::from(""));
+        lines.push(Line::from(Span::styled(
+            "  Tip: To re-authenticate, click [1] Browser, copy Cookie (F12), then [2].",
+            Style::default().fg(FG_DIM),
+        )));
+        lines.push(Line::from(""));
+    } else {
+        lines.extend([
+            Line::from(vec![
+                Span::styled("  STEP 1  ", Style::default().fg(MINT_2).add_modifier(Modifier::BOLD)),
+                Span::styled("Click ", Style::default().fg(FG_SOFT)),
+                Span::styled("[1] ↗ Browser", Style::default().fg(FG).add_modifier(Modifier::BOLD)),
+                Span::styled(" & sign in to music.youtube.com", Style::default().fg(FG_SOFT)),
+            ]),
+            Line::from(""),
+            Line::from(vec![
+                Span::styled("  STEP 2  ", Style::default().fg(MINT_2).add_modifier(Modifier::BOLD)),
+                Span::styled("In that browser window, copy your Cookie header:", Style::default().fg(FG)),
+            ]),
+            Line::from(vec![
+                Span::styled("          1. Press ", Style::default().fg(FG_SOFT)),
+                Span::styled("F12", Style::default().fg(MINT_3).add_modifier(Modifier::BOLD)),
+                Span::styled(" → click ", Style::default().fg(FG_SOFT)),
+                Span::styled("Network", Style::default().fg(MINT_3).add_modifier(Modifier::BOLD)),
+                Span::styled(" → press ", Style::default().fg(FG_SOFT)),
+                Span::styled("F5", Style::default().fg(MINT_3).add_modifier(Modifier::BOLD)),
+                Span::styled(" to reload", Style::default().fg(FG_SOFT)),
+            ]),
+            Line::from(vec![
+                Span::styled("          2. Click any ", Style::default().fg(FG_SOFT)),
+                Span::styled("music.youtube.com", Style::default().fg(FG).add_modifier(Modifier::BOLD)),
+                Span::styled(" request → ", Style::default().fg(FG_SOFT)),
+                Span::styled("Headers", Style::default().fg(MINT_3).add_modifier(Modifier::BOLD)),
+            ]),
+            Line::from(vec![
+                Span::styled("          3. Right-click ", Style::default().fg(FG_SOFT)),
+                Span::styled("Cookie", Style::default().fg(MINT_3).add_modifier(Modifier::BOLD)),
+                Span::styled(" (under Request Headers) → ", Style::default().fg(FG_SOFT)),
+                Span::styled("Copy Value", Style::default().fg(FG).add_modifier(Modifier::BOLD)),
+            ]),
+            Line::from(Span::styled(
+                "          4. Close the private window WITHOUT signing out",
+                Style::default().fg(FG_DIM),
+            )),
+            Line::from(""),
+            Line::from(vec![
+                Span::styled("  STEP 3  ", Style::default().fg(MINT_2).add_modifier(Modifier::BOLD)),
+                Span::styled("Click ", Style::default().fg(FG_SOFT)),
+                Span::styled("Paste & Sign In", Style::default().fg(FG).add_modifier(Modifier::BOLD)),
+                Span::styled(" (clipboard is cleared right after save)", Style::default().fg(FG_DIM)),
+            ]),
+            Line::from(""),
+        ]);
+    }
+
+    lines.push(Line::from(Span::styled(
+        format!("  {}", truncate_w(&format!("{msg_prefix}{}", app.login_msg), inner_w)),
+        Style::default().fg(msg_col),
+    )));
+    lines.push(Line::from(""));
+
+    let btn_row_y = popup.y + 1 + lines.len() as u16;
+    lines.push(Line::from(vec![
+        Span::raw("  "),
+        Span::styled(
+            btn_open,
+            Style::default()
+                .fg(BG)
+                .bg(MINT_2)
+                .add_modifier(Modifier::BOLD),
+        ),
+        Span::raw("  "),
+        Span::styled(
+            btn_paste,
+            Style::default()
+                .fg(FG)
+                .bg(SEL_BG)
+                .add_modifier(Modifier::BOLD),
+        ),
+        Span::raw("  "),
+        Span::styled(
+            if signed_in { btn_refresh } else { "" },
+            Style::default().fg(FG_SOFT).bg(DOCK_BG),
+        ),
+        Span::raw(if signed_in { "  " } else { "" }),
+        Span::styled(
+            if signed_in { btn_out } else { "" },
+            Style::default().fg(ERR).bg(DOCK_BG),
+        ),
+        Span::raw("  "),
+        Span::styled(btn_close, Style::default().fg(FG_DIM).bg(SIDEBAR_BG)),
+    ]));
+
     let mut bx = popup.x + 1 + 2;
     app.last_login_btns[0] = Rect {
         x: bx,
@@ -2714,6 +2900,17 @@ pub fn run() -> io::Result<()> {
                                     app.last_sixel_key = None;
                                     app.last_mini_rows.clear();
                                 }
+                                KeyCode::Up | KeyCode::Char('k') if !app.profiles.is_empty() => {
+                                    app.profile_cursor = app.profile_cursor.saturating_sub(1);
+                                }
+                                KeyCode::Down | KeyCode::Char('j') if !app.profiles.is_empty() => {
+                                    if app.profile_cursor + 1 < app.profiles.len() {
+                                        app.profile_cursor += 1;
+                                    }
+                                }
+                                KeyCode::Enter if app.cookie.is_some() && !app.profiles.is_empty() => {
+                                    app.switch_profile_to(app.profile_cursor);
+                                }
                                 KeyCode::Char('1') | KeyCode::Char('o') => app.spawn_open_browser(),
                                 KeyCode::Char('2') | KeyCode::Char('p') | KeyCode::Enter => {
                                     app.login_from_clipboard();
@@ -2721,8 +2918,9 @@ pub fn run() -> io::Result<()> {
                                 KeyCode::Char('r') if app.cookie.is_some() => {
                                     app.login_busy = true;
                                     app.login_err = false;
-                                    app.login_msg = "Refreshing session cookies…".to_owned();
+                                    app.login_msg = "Refreshing session & profiles…".to_owned();
                                     app.spawn_auth_refresh(true);
+                                    app.spawn_fetch_profiles();
                                 }
                                 KeyCode::Char('x') if app.cookie.is_some() => {
                                     app.sign_out_in_app();
@@ -2885,15 +3083,22 @@ pub fn run() -> io::Result<()> {
                                         && me.row >= r.y
                                         && me.row < r.y + r.height
                                 };
-                                if hit(app.last_login_btns[0]) {
+                                if let Some(&(_, pidx)) = app
+                                    .last_profile_rows
+                                    .iter()
+                                    .find(|(y, _)| *y == me.row)
+                                {
+                                    app.switch_profile_to(pidx);
+                                } else if hit(app.last_login_btns[0]) {
                                     app.spawn_open_browser();
                                 } else if hit(app.last_login_btns[1]) {
                                     app.login_from_clipboard();
                                 } else if hit(app.last_login_btns[2]) && app.cookie.is_some() {
                                     app.login_busy = true;
                                     app.login_err = false;
-                                    app.login_msg = "Refreshing session cookies…".to_owned();
+                                    app.login_msg = "Refreshing session & profiles…".to_owned();
                                     app.spawn_auth_refresh(true);
+                                    app.spawn_fetch_profiles();
                                 } else if hit(app.last_login_btns[3]) && app.cookie.is_some() {
                                     app.sign_out_in_app();
                                 } else if hit(app.last_login_close) {
