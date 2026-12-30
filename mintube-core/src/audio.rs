@@ -450,22 +450,35 @@ fn spawn_downloader(
                 Some(t) => (offset + chunk_size - 1).min(t - 1),
                 None => offset + chunk_size - 1,
             };
-            let resp = match agent
-                .get(&url)
-                .set("User-Agent", &user_agent)
-                .set("Range", &format!("bytes={offset}-{end}"))
-                .call()
-            {
-                Ok(r) => r,
-                Err(_) => {
-                    let (lock, cv) = &*dl_shared;
-                    let mut guard = lock.lock().unwrap_or_else(|e| e.into_inner());
-                    if guard.generation == my_gen {
-                        guard.failed = true;
-                        cv.notify_all();
+            let mut resp_opt = None;
+            for attempt in 0..2 {
+                match agent
+                    .get(&url)
+                    .set("User-Agent", &user_agent)
+                    .set("Range", &format!("bytes={offset}-{end}"))
+                    .call()
+                {
+                    Ok(r) if attempt == 0 && (r.status() == 429 || r.status() >= 500) => {
+                        thread::sleep(Duration::from_millis(250));
                     }
-                    continue;
+                    Ok(r) => {
+                        resp_opt = Some(r);
+                        break;
+                    }
+                    Err(_) if attempt == 0 => {
+                        thread::sleep(Duration::from_millis(250));
+                    }
+                    Err(_) => break,
                 }
+            }
+            let Some(resp) = resp_opt else {
+                let (lock, cv) = &*dl_shared;
+                let mut guard = lock.lock().unwrap_or_else(|e| e.into_inner());
+                if guard.generation == my_gen {
+                    guard.failed = true;
+                    cv.notify_all();
+                }
+                continue;
             };
             if total_len.is_none() {
                 if let Some(cr) = resp.header("Content-Range") {

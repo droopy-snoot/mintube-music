@@ -141,7 +141,7 @@ pub struct CachedUrl {
     pub expire_unix: i64,
 }
 
-#[derive(Debug, Default, Serialize, Deserialize)]
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
 struct ClientHealth {
     ok: u32,
     fail: u32,
@@ -208,15 +208,76 @@ pub fn load_cache() -> ResolverCache {
 }
 
 pub fn save_cache(cache: &ResolverCache) {
+    use std::sync::atomic::{AtomicU64, Ordering};
+    static TMP_SEQ: AtomicU64 = AtomicU64::new(0);
+
     let p = cache_path();
-    if let Some(dir) = p.parent() {
-        let _ = fs::create_dir_all(dir);
+    let is_link = fs::symlink_metadata(&p)
+        .map(|m| m.file_type().is_symlink())
+        .unwrap_or(false);
+    if is_link {
+        return;
     }
-    let tmp = p.with_extension("json.tmp");
-    if let Ok(json) = serde_json::to_string(cache) {
-        if fs::write(&tmp, json).is_ok() {
-            let _ = fs::rename(&tmp, &p);
+    if let Some(dir) = p.parent() {
+        let dir_link = fs::symlink_metadata(dir)
+            .map(|m| m.file_type().is_symlink())
+            .unwrap_or(false);
+        if dir_link {
+            return;
         }
+        let _ = fs::create_dir_all(dir);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let _ = fs::set_permissions(dir, fs::Permissions::from_mode(0o700));
+        }
+    }
+
+    // Prune expired signed URLs and cap size so startup parsing stays fast.
+    let now = now_unix_i64();
+    let mut pruned = ResolverCache {
+        visitor_data: cache.visitor_data.clone(),
+        urls: cache
+            .urls
+            .iter()
+            .filter(|(_, v)| v.expire_unix - URL_SAFETY_MARGIN_SECS > now)
+            .map(|(k, v)| (k.clone(), v.clone()))
+            .collect(),
+        health: cache.health.clone(),
+    };
+    const MAX_CACHED_URLS: usize = 200;
+    if pruned.urls.len() > MAX_CACHED_URLS {
+        let mut by_exp: Vec<(String, i64)> = pruned
+            .urls
+            .iter()
+            .map(|(k, v)| (k.clone(), v.expire_unix))
+            .collect();
+        by_exp.sort_by_key(|(_, exp)| *exp);
+        let drop_n = by_exp.len() - MAX_CACHED_URLS;
+        for (k, _) in by_exp.into_iter().take(drop_n) {
+            pruned.urls.remove(&k);
+        }
+    }
+
+    let seq = TMP_SEQ.fetch_add(1, Ordering::Relaxed);
+    let tmp = p.with_file_name(format!("cache.{}.{seq}.tmp", std::process::id()));
+    let Ok(json) = serde_json::to_string(&pruned) else {
+        return;
+    };
+    let mut opts = fs::OpenOptions::new();
+    opts.write(true).create_new(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        opts.mode(0o600);
+    }
+    let write_ok = opts.open(&tmp).and_then(|mut f| f.write_all(json.as_bytes())).is_ok();
+    if write_ok {
+        if fs::rename(&tmp, &p).is_err() {
+            let _ = fs::remove_file(&tmp);
+        }
+    } else {
+        let _ = fs::remove_file(&tmp);
     }
 }
 
@@ -567,7 +628,18 @@ pub fn resolve_track(
     Err(format!("No direct stream ({last_status})"))
 }
 
+fn is_safe_track_id(id: &str) -> bool {
+    !id.is_empty()
+        && id.len() <= 64
+        && id
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_')
+}
+
 pub fn download_track(track: &Track, cookie: Option<&str>) -> Result<PathBuf, String> {
+    if !is_safe_track_id(&track.id) {
+        return Err("invalid track id".to_owned());
+    }
     let agent = make_agent();
     let mut cache = load_cache();
     let res = resolve_track(&agent, &mut cache, &track.id, cookie)?;
@@ -590,47 +662,70 @@ pub fn download_track(track: &Track, cookie: Option<&str>) -> Result<PathBuf, St
     let tmp = dst.with_extension(format!("{ext}.part"));
     let mut file = fs::File::create(&tmp).map_err(|e| format!("create failed: {e}"))?;
 
-    let mut offset: u64 = 0;
-    let mut total = res.entry.content_length;
-    let mut buf = vec![0u8; 64 * 1024];
-    loop {
-        if let Some(t) = total {
-            if offset >= t {
-                break;
-            }
-        }
-        let end = match total {
-            Some(t) => (offset + 512 * 1024 - 1).min(t - 1),
-            None => offset + 512 * 1024 - 1,
-        };
-        let resp = agent
-            .get(&res.entry.url)
-            .set("User-Agent", &res.entry.user_agent)
-            .set("Range", &format!("bytes={offset}-{end}"))
-            .call()
-            .map_err(|e| format!("download failed: {e}"))?;
-        if total.is_none() {
-            if let Some(cr) = resp.header("Content-Range") {
-                total = cr.rsplit('/').next().and_then(|s| s.parse::<u64>().ok());
-            }
-        }
-        let mut reader = resp.into_reader();
-        let mut got = 0u64;
+    let dl_res: Result<(), String> = (|| {
+        let mut offset: u64 = 0;
+        let mut total = res.entry.content_length;
+        let mut buf = vec![0u8; 64 * 1024];
         loop {
-            let n = reader.read(&mut buf).map_err(|e| format!("read failed: {e}"))?;
-            if n == 0 {
+            if let Some(t) = total {
+                if offset >= t {
+                    break;
+                }
+            }
+            let end = match total {
+                Some(t) => (offset + 512 * 1024 - 1).min(t - 1),
+                None => offset + 512 * 1024 - 1,
+            };
+            let resp = agent
+                .get(&res.entry.url)
+                .set("User-Agent", &res.entry.user_agent)
+                .set("Range", &format!("bytes={offset}-{end}"))
+                .call()
+                .map_err(|e| format!("download failed: {e}"))?;
+            let status = resp.status();
+            if status >= 400 {
+                return Err(format!("download failed: HTTP {status}"));
+            }
+            if total.is_none() {
+                if let Some(cr) = resp.header("Content-Range") {
+                    total = cr.rsplit('/').next().and_then(|s| s.parse::<u64>().ok());
+                }
+            }
+            let mut reader = resp.into_reader();
+            let mut got = 0u64;
+            loop {
+                let n = reader.read(&mut buf).map_err(|e| format!("read failed: {e}"))?;
+                if n == 0 {
+                    break;
+                }
+                file.write_all(&buf[..n]).map_err(|e| format!("write failed: {e}"))?;
+                got += n as u64;
+            }
+            offset += got;
+            if got == 0 {
+                if let Some(t) = total {
+                    if offset < t {
+                        return Err("download ended early".to_owned());
+                    }
+                }
                 break;
             }
-            file.write_all(&buf[..n]).map_err(|e| format!("write failed: {e}"))?;
-            got += n as u64;
+            if status == 200 {
+                break;
+            }
         }
-        offset += got;
-        if got == 0 {
-            break;
-        }
-    }
+        Ok(())
+    })();
+
     drop(file);
-    fs::rename(&tmp, &dst).map_err(|e| format!("finalize failed: {e}"))?;
+    if let Err(e) = dl_res {
+        let _ = fs::remove_file(&tmp);
+        return Err(e);
+    }
+    fs::rename(&tmp, &dst).map_err(|e| {
+        let _ = fs::remove_file(&tmp);
+        format!("finalize failed: {e}")
+    })?;
     Ok(dst)
 }
 
@@ -1443,5 +1538,15 @@ mod tests {
         assert_eq!(parse_duration_secs("4:09"), Some(249));
         assert_eq!(parse_duration_secs("1:02:03"), Some(3723));
         assert_eq!(urlencode("Daft Punk & Co"), "Daft%20Punk%20%26%20Co");
+    }
+
+    #[test]
+    fn validates_track_ids_against_path_traversal() {
+        assert!(is_safe_track_id("5NV6Rdv1a3I"));
+        assert!(is_safe_track_id("abc-123_XYZ"));
+        assert!(!is_safe_track_id(""));
+        assert!(!is_safe_track_id("../evil"));
+        assert!(!is_safe_track_id("a/b"));
+        assert!(!is_safe_track_id("a\\b"));
     }
 }

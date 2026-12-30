@@ -116,9 +116,21 @@ mod win {
             .map(std::path::PathBuf::from)
             .unwrap_or_else(std::env::temp_dir);
         let dir = base.join("mintube-core");
+        if std::fs::symlink_metadata(&dir)
+            .map(|m| m.file_type().is_symlink())
+            .unwrap_or(false)
+        {
+            return None;
+        }
         let path = dir.join("mintube.ico");
+        if std::fs::symlink_metadata(&path)
+            .map(|m| m.file_type().is_symlink())
+            .unwrap_or(false)
+        {
+            return None;
+        }
         let ok = std::fs::metadata(&path)
-            .map(|m| m.len() == ICON_BYTES.len() as u64)
+            .map(|m| m.is_file() && m.len() == ICON_BYTES.len() as u64)
             .unwrap_or(false);
         if !ok {
             let _ = std::fs::create_dir_all(&dir);

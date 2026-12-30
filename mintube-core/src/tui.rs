@@ -1,6 +1,7 @@
 use std::collections::{HashMap, HashSet};
 use std::io::{self, Write};
 use std::sync::mpsc::{self, Receiver, Sender};
+use std::sync::{Arc, Mutex};
 use std::thread;
 use std::time::{Duration, Instant};
 
@@ -34,7 +35,8 @@ use crate::innertube::{
     download_track, ensure_visitor_data, fetch_browse_rows, fetch_cover_bytes,
     fetch_lyrics_data, fetch_mini_cover_bytes, list_local_downloads, load_cache,
     load_cookie_header, load_volume_pct, local_download_for, make_agent, resolve_track,
-    save_volume_pct, search_songs, CachedUrl, ListRow, LyricLine, LyricsData, Track, CLIENTS,
+    save_volume_pct, search_songs, CachedUrl, ListRow, LyricLine, LyricsData, ResolverCache, Track,
+    CLIENTS,
 };
 use crate::sixel::{
     encode_kitty, encode_sixel, encode_sixel_mini, kitty_delete_all, kitty_delete_id,
@@ -255,6 +257,8 @@ struct App {
     tx: Sender<BgEvent>,
     rx: Receiver<BgEvent>,
     visitor_data: Option<String>,
+    http_client: Arc<crate::http::Client>,
+    resolver_cache: Arc<Mutex<ResolverCache>>,
     cookie: Option<String>,
     auth_status: AuthStatus,
     last_auth_refresh: Instant,
@@ -280,10 +284,11 @@ impl App {
         let (mini_tx, mini_rx) = mpsc::channel::<(String, Option<String>)>();
         let mini_out = tx.clone();
         let kitty_gfx = use_kitty_graphics();
+        let http_client = Arc::new(make_agent());
+        let mini_agent = Arc::clone(&http_client);
         thread::spawn(move || {
-            let agent = make_agent();
             while let Ok((id, thumb_url)) = mini_rx.recv() {
-                let Some(bytes) = fetch_mini_cover_bytes(&agent, &id, thumb_url.as_deref()) else {
+                let Some(bytes) = fetch_mini_cover_bytes(&mini_agent, &id, thumb_url.as_deref()) else {
                     continue;
                 };
                 let side = if kitty_gfx { 48 } else { 20 };
@@ -300,8 +305,9 @@ impl App {
         });
         let mut cache = load_cache();
         let cookie = load_cookie_header();
-        let agent = make_agent();
-        ensure_visitor_data(&agent, &mut cache, cookie.as_deref());
+        ensure_visitor_data(&http_client, &mut cache, cookie.as_deref());
+        let init_vd = cache.visitor_data.clone();
+        let resolver_cache = Arc::new(Mutex::new(cache));
         let mut list_state = ListState::default();
         list_state.select(Some(0));
         let start_source = if cookie.is_some() {
@@ -368,7 +374,9 @@ impl App {
             audio: AudioEngine::new(init_vol),
             tx,
             rx,
-            visitor_data: cache.visitor_data.clone(),
+            visitor_data: init_vd,
+            http_client,
+            resolver_cache,
             auth_status: if cookie.is_some() {
                 AuthStatus::SignedIn {
                     account_name: None,
@@ -408,8 +416,8 @@ impl App {
         self.last_auth_refresh = Instant::now();
         let tx = self.tx.clone();
         let vd = self.visitor_data.clone();
+        let agent = Arc::clone(&self.http_client);
         thread::spawn(move || {
-            let agent = make_agent();
             let mut active = cookie;
             let mut rotated_cookie = None;
             if let RotateResult::Updated { cookie: fresh, .. } =
@@ -482,11 +490,12 @@ impl App {
                 self.login_msg = "Verifying sign-in with YouTube Music…".to_owned();
                 let tx = self.tx.clone();
                 let vd = self.visitor_data.clone();
+                let agent = Arc::clone(&self.http_client);
+                let cache_arc = Arc::clone(&self.resolver_cache);
                 thread::spawn(move || {
-                    let agent = make_agent();
-                    let mut cache = load_cache();
                     let mut active_vd = vd;
                     if active_vd.is_none() {
+                        let mut cache = cache_arc.lock().unwrap_or_else(|e| e.into_inner());
                         ensure_visitor_data(&agent, &mut cache, Some(&cookie));
                         active_vd = cache.visitor_data.clone();
                     }
@@ -593,7 +602,7 @@ impl App {
             return;
         }
         if self.cookie.is_none() && src != Source::Home {
-            self.set_status("Sign in via mintube-music --login", true);
+            self.set_status("Click ⚷ (or press K) to sign in", true);
             return;
         }
         self.busy = true;
@@ -601,9 +610,9 @@ impl App {
         let tx = self.tx.clone();
         let vd = self.visitor_data.clone();
         let cookie = self.cookie.clone();
+        let agent = Arc::clone(&self.http_client);
         thread::spawn(move || {
             let t0 = Instant::now();
-            let agent = make_agent();
             let result = fetch_browse_rows(
                 &agent,
                 browse_id,
@@ -628,9 +637,9 @@ impl App {
         let vd = self.visitor_data.clone();
         let cookie = self.cookie.clone();
         let source = self.source;
+        let agent = Arc::clone(&self.http_client);
         thread::spawn(move || {
             let t0 = Instant::now();
-            let agent = make_agent();
             let result =
                 fetch_browse_rows(&agent, &browse_id, vd.as_deref(), cookie.as_deref(), false, 150);
             let _ = tx.send(BgEvent::Loaded {
@@ -655,9 +664,9 @@ impl App {
         let tx = self.tx.clone();
         let vd = self.visitor_data.clone();
         let cookie = self.cookie.clone();
+        let agent = Arc::clone(&self.http_client);
         thread::spawn(move || {
             let t0 = Instant::now();
-            let agent = make_agent();
             let result = search_songs(&agent, &q, vd.as_deref(), cookie.as_deref(), 40);
             let _ = tx.send(BgEvent::Loaded {
                 source: Source::Search,
@@ -671,11 +680,14 @@ impl App {
     fn spawn_resolve(&self, track: Track, auto_play: bool) {
         let tx = self.tx.clone();
         let cookie = self.cookie.clone();
+        let agent = Arc::clone(&self.http_client);
+        let cache_arc = Arc::clone(&self.resolver_cache);
         thread::spawn(move || {
-            let agent = make_agent();
-            let mut cache = load_cache();
-            let result = resolve_track(&agent, &mut cache, &track.id, cookie.as_deref())
-                .map(|r| (r.entry, r.api_ms, r.from_cache));
+            let result = {
+                let mut cache = cache_arc.lock().unwrap_or_else(|e| e.into_inner());
+                resolve_track(&agent, &mut cache, &track.id, cookie.as_deref())
+                    .map(|r| (r.entry, r.api_ms, r.from_cache))
+            };
             let _ = tx.send(BgEvent::Resolved {
                 track,
                 result,
@@ -689,8 +701,8 @@ impl App {
         let vd = self.visitor_data.clone();
         let cookie = self.cookie.clone();
         let id = track.id.clone();
+        let agent = Arc::clone(&self.http_client);
         thread::spawn(move || {
-            let agent = make_agent();
             let data = fetch_lyrics_data(&agent, &track, vd.as_deref(), cookie.as_deref());
             let _ = tx.send(BgEvent::Lyrics(id, data));
         });
@@ -710,8 +722,8 @@ impl App {
         };
         let kitty_gfx = self.kitty_gfx;
         let tx = self.tx.clone();
+        let agent = Arc::clone(&self.http_client);
         thread::spawn(move || {
-            let agent = make_agent();
             let Some(bytes) = fetch_cover_bytes(&agent, &track) else {
                 return;
             };

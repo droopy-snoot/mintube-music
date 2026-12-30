@@ -159,6 +159,12 @@ mod win {
                 return Err("WinHttpOpen failed".to_owned());
             }
             let (secure, host, port, path) = super::parse_url(&self.url)?;
+            if !secure {
+                return Err("refusing non-HTTPS URL".to_owned());
+            }
+            for (k, v) in &self.headers {
+                super::validate_header(k, v)?;
+            }
             let host_w = to_wide(&host);
             let conn =
                 Handle(unsafe { WinHttpConnect(self.client.session.0, host_w.as_ptr(), port, 0) });
@@ -376,6 +382,8 @@ mod unix {
     const CURLOPT_POSTFIELDSIZE_LARGE: c_int = 30120;
     const CURLOPT_TIMEOUT_MS: c_int = 155;
     const CURLOPT_CONNECTTIMEOUT_MS: c_int = 156;
+    const CURLOPT_PROTOCOLS_STR: c_int = 10318;
+    const CURLOPT_REDIR_PROTOCOLS_STR: c_int = 10319;
     const CURLINFO_RESPONSE_CODE: c_int = 0x200000 + 2;
 
     const MAX_RESPONSE_BYTES: usize = 16 * 1024 * 1024;
@@ -545,19 +553,23 @@ mod unix {
         }
 
         fn execute(self, body: Option<&[u8]>) -> Result<Response, String> {
-            let _ = super::parse_url(&self.url)?;
+            let (secure, _, _, _) = super::parse_url(&self.url)?;
+            if !secure {
+                return Err("refusing non-HTTPS URL".to_owned());
+            }
             let url_c = CString::new(self.url.as_str()).map_err(|_| "invalid URL".to_owned())?;
             let handle = self.client.checkout()?;
 
             let mut slist = Slist(null_mut());
             for (k, v) in &self.headers {
+                super::validate_header(k, v)?;
                 let line = format!("{k}: {v}");
-                if let Ok(c) = CString::new(line) {
-                    let next = unsafe { curl_slist_append(slist.0, c.as_ptr()) };
-                    if !next.is_null() {
-                        slist.0 = next;
-                    }
+                let c = CString::new(line).map_err(|_| "invalid header".to_owned())?;
+                let next = unsafe { curl_slist_append(slist.0, c.as_ptr()) };
+                if next.is_null() {
+                    return Err("curl_slist_append failed".to_owned());
                 }
+                slist.0 = next;
             }
 
             let mut write_state = WriteState {
@@ -565,12 +577,15 @@ mod unix {
                 overflow: false,
             };
             let mut headers: HashMap<String, Vec<String>> = HashMap::new();
+            let https_only = b"https\0";
 
             let code = unsafe {
                 curl_easy_setopt(handle.0, CURLOPT_URL, url_c.as_ptr());
                 curl_easy_setopt(handle.0, CURLOPT_NOSIGNAL, 1 as c_long);
                 curl_easy_setopt(handle.0, CURLOPT_FOLLOWLOCATION, 1 as c_long);
                 curl_easy_setopt(handle.0, CURLOPT_MAXREDIRS, 5 as c_long);
+                curl_easy_setopt(handle.0, CURLOPT_PROTOCOLS_STR, https_only.as_ptr());
+                curl_easy_setopt(handle.0, CURLOPT_REDIR_PROTOCOLS_STR, https_only.as_ptr());
                 curl_easy_setopt(handle.0, CURLOPT_CONNECTTIMEOUT_MS, 5000 as c_long);
                 curl_easy_setopt(handle.0, CURLOPT_TIMEOUT_MS, 20000 as c_long);
                 if !slist.0.is_null() {
@@ -713,6 +728,16 @@ pub use win::{Client, Response};
 #[cfg(not(windows))]
 pub use unix::{Client, Response};
 
+pub(crate) fn validate_header(name: &str, value: &str) -> Result<(), String> {
+    if name.is_empty()
+        || name.chars().any(|c| c == ':' || c.is_whitespace() || c.is_control())
+        || value.chars().any(|c| c == '\r' || c == '\n' || c == '\0' || (c.is_control() && c != '\t'))
+    {
+        return Err("invalid HTTP header".to_owned());
+    }
+    Ok(())
+}
+
 pub(crate) fn parse_url(url: &str) -> Result<(bool, String, u16, String), String> {
     let (secure, rest) = if let Some(r) = url.strip_prefix("https://") {
         (true, r)
@@ -765,5 +790,14 @@ mod tests {
         );
         assert_eq!(unix::parse_header_line("HTTP/2 206\r\n"), None);
         assert_eq!(unix::parse_header_line("\r\n"), None);
+    }
+
+    #[test]
+    fn rejects_header_injection_chars() {
+        assert!(validate_header("User-Agent", "Mozilla/5.0").is_ok());
+        assert!(validate_header("Bad:Name", "val").is_err());
+        assert!(validate_header("X-Test", "ok\r\nInjected: 1").is_err());
+        assert!(validate_header("X-Test", "ok\0val").is_err());
+        assert!(validate_header("", "val").is_err());
     }
 }
