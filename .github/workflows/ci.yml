@@ -1,0 +1,169 @@
+name: CI
+
+on:
+  pull_request:
+    branches: [main]
+  push:
+    branches: [main]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ci-${{ github.workflow }}-${{ github.event.pull_request.number || github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  hygiene:
+    name: hygiene
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          persist-credentials: false
+
+      - name: Check for forbidden files and leaked cookies
+        run: |
+          set -euo pipefail
+          bad_files="$(git ls-files | grep -E '(^|/)(cookies\.txt|\.env|target/|dist/)|\.part$' || true)"
+          if [ -n "$bad_files" ]; then
+            echo "::error::Forbidden files tracked in git:"
+            echo "$bad_files"
+            exit 1
+          fi
+          # Flag long live SAPISID cookie tokens while allowing short unit-test placeholders.
+          if git grep -nE 'SAPISID=[A-Za-z0-9/_-]{16,}' -- . ':!.github/workflows/ci.yml'; then
+            echo "::error::Potential live Google SAPISID cookie detected in tracked files."
+            exit 1
+          fi
+          echo "Hygiene checks passed."
+
+      - name: Validate shell scripts
+        run: |
+          set -euo pipefail
+          sh -n scripts/get.sh
+          sh -n scripts/install.sh
+          sh -n scripts/uninstall.sh
+
+  changes:
+    name: changes
+    runs-on: ubuntu-latest
+    outputs:
+      desktop: ${{ steps.filter.outputs.desktop }}
+      android: ${{ steps.filter.outputs.android }}
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+
+      - id: filter
+        run: |
+          set -euo pipefail
+          if [ "${{ github.event_name }}" != "pull_request" ]; then
+            echo "desktop=true" >> "$GITHUB_OUTPUT"
+            echo "android=true" >> "$GITHUB_OUTPUT"
+            exit 0
+          fi
+          BASE="${{ github.event.pull_request.base.sha }}"
+          HEAD="${{ github.event.pull_request.head.sha }}"
+          FILES="$(git diff --name-only "$BASE" "$HEAD")"
+          echo "Changed files:"
+          echo "$FILES"
+
+          DESKTOP=false
+          ANDROID=false
+          if echo "$FILES" | grep -qE '^(src/|mintube-core/|Cargo\.(toml|lock)$|build\.rs$|assets/|packaging/(chocolatey|inno|linux|scoop|winget)/|scripts/|\.github/workflows/(ci|release)\.yml$)'; then
+            DESKTOP=true
+          fi
+          if echo "$FILES" | grep -qE '^(android/|fastlane/|packaging/fdroid/|mintube-core/src/(auth|innertube)\.rs$|\.github/workflows/(ci|android)\.yml$)'; then
+            ANDROID=true
+          fi
+          echo "desktop=$DESKTOP" >> "$GITHUB_OUTPUT"
+          echo "android=$ANDROID" >> "$GITHUB_OUTPUT"
+
+  core-linux:
+    name: core-linux
+    needs: changes
+    if: needs.changes.outputs.desktop == 'true'
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          persist-credentials: false
+
+      - name: Install Linux build dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            pkg-config libasound2-dev libdbus-1-dev libcurl4-openssl-dev libgdk-pixbuf-2.0-dev
+
+      - uses: dtolnay/rust-toolchain@e3de266d830a87de7ef0d2a8fd0427848d6e58f1 # stable
+
+      - name: Test & build mintube-music and mintube-core
+        run: |
+          cargo test --locked
+          cargo build --locked
+          cargo test --locked --manifest-path mintube-core/Cargo.toml
+          cargo build --locked --manifest-path mintube-core/Cargo.toml
+
+  core-windows:
+    name: core-windows
+    needs: changes
+    if: needs.changes.outputs.desktop == 'true'
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          persist-credentials: false
+
+      - uses: dtolnay/rust-toolchain@e3de266d830a87de7ef0d2a8fd0427848d6e58f1 # stable
+
+      - name: Test mintube-music and mintube-core
+        run: |
+          cargo test --locked
+          cargo test --locked --manifest-path mintube-core/Cargo.toml
+
+  android-build:
+    name: android-build
+    needs: changes
+    if: needs.changes.outputs.android == 'true'
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          persist-credentials: false
+
+      - name: Test APK builder
+        working-directory: android/apk
+        run: cargo test --locked
+
+      - name: Build unsigned APK
+        working-directory: android/apk
+        run: cargo run --release --locked
+
+  ci-gate:
+    name: ci-gate
+    needs: [hygiene, core-linux, core-windows, android-build]
+    if: always()
+    runs-on: ubuntu-latest
+    steps:
+      - name: Verify all required checks passed or were cleanly skipped
+        run: |
+          set -euo pipefail
+          echo "hygiene=${{ needs.hygiene.result }}"
+          echo "core-linux=${{ needs.core-linux.result }}"
+          echo "core-windows=${{ needs.core-windows.result }}"
+          echo "android-build=${{ needs.android-build.result }}"
+          if [ "${{ needs.hygiene.result }}" != "success" ]; then
+            echo "::error::hygiene did not succeed"
+            exit 1
+          fi
+          for res in "${{ needs.core-linux.result }}" "${{ needs.core-windows.result }}" "${{ needs.android-build.result }}"; do
+            if [ "$res" != "success" ] && [ "$res" != "skipped" ]; then
+              echo "::error::One or more CI jobs failed or were cancelled ($res)"
+              exit 1
+            fi
+          done
+          echo "All CI gates passed."
