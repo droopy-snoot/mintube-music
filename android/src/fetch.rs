@@ -10,7 +10,7 @@ use std::sync::{Arc, Condvar, LazyLock, Mutex, MutexGuard};
 use std::thread;
 use std::time::{Duration, SystemTime};
 
-use crate::innertube::{self, ResolverCache, Track};
+use crate::innertube::{self, ListRow, ResolverCache, Track};
 use crate::{post, Ev};
 
 const CHUNK: u64 = 1024 * 1024;
@@ -30,17 +30,58 @@ static RESOLVER: LazyLock<Mutex<ResolverCache>> = LazyLock::new(|| {
     Mutex::new(c)
 });
 
+/// Kept apart from `RESOLVER`, which stays locked while a song is being looked up: searching and
+/// browsing must not wait for that.
+static VISITOR: Mutex<Option<String>> = Mutex::new(None);
+
 /// Anonymous visitor id every InnerTube request carries, fetched once and cached on disk.
 pub fn visitor(cookie: Option<&str>) -> Option<String> {
+    let known = lock(&VISITOR).clone();
+    if known.is_some() {
+        return known;
+    }
     let mut c = lock(&RESOLVER);
     innertube::ensure_visitor_data(&innertube::make_agent(), &mut c, cookie);
+    *lock(&VISITOR) = c.visitor_data.clone();
     c.visitor_data.clone()
 }
 
 pub fn forget_visitor() {
     let mut c = lock(&RESOLVER);
     c.visitor_data = None;
+    *lock(&VISITOR) = None;
     innertube::save_cache(&c);
+}
+
+// ---- Last seen tabs, so the app opens with content instead of a spinner ----
+
+fn page_path(tab: &str) -> PathBuf {
+    cache_dir("pages").join(tab)
+}
+
+/// Rows of a tab as last seen, and how many seconds ago that was.
+pub fn load_page(tab: &str) -> Option<(Vec<ListRow>, i64)> {
+    let (when, rows): (i64, Vec<ListRow>) = serde_json::from_slice(&fs::read(page_path(tab)).ok()?).ok()?;
+    // A clock set back counts as very old.
+    let age = innertube::now_unix_i64() - when;
+    Some((rows, if age < 0 { i64::MAX } else { age }))
+}
+
+pub fn save_page(tab: &str, rows: &[ListRow]) {
+    let (path, tmp) = (page_path(tab), cache_dir("pages").join("tmp"));
+    if rows.is_empty() {
+        let _ = fs::remove_file(path);
+        return;
+    }
+    let _ = fs::create_dir_all(cache_dir("pages"));
+    if let Ok(json) = serde_json::to_vec(&(innertube::now_unix_i64(), rows)) {
+        let _ = fs::write(&tmp, json).and_then(|()| fs::rename(&tmp, &path));
+    }
+}
+
+/// They belong to one profile.
+pub fn forget_pages() {
+    let _ = fs::remove_dir_all(cache_dir("pages"));
 }
 
 pub fn cache_dir(kind: &str) -> PathBuf {
@@ -192,8 +233,13 @@ impl Fetch {
             let before = have;
             let attempt = (|| -> Result<(), String> {
                 let cookie = innertube::load_cookie_header();
-                let entry =
-                    innertube::resolve_track(&agent, &mut lock(&RESOLVER), &self.id, cookie.as_deref())?.entry;
+                let mut resolver = lock(&RESOLVER);
+                if self.cancelled.load(Ordering::Relaxed) {
+                    // Skipped while waiting for its turn: do not delay the song wanted now.
+                    return Err("cancelled".into());
+                }
+                let entry = innertube::resolve_track(&agent, &mut resolver, &self.id, cookie.as_deref())?.entry;
+                drop(resolver);
                 if total.is_none() {
                     total = entry.content_length;
                 }

@@ -19,6 +19,9 @@ const ROW_PX: u32 = 160;
 /// Suggestions follow each short pause in typing; the heavier full search waits for a real stop.
 const SUGGEST_MS: i64 = 120;
 const SETTLE_MS: i64 = 700;
+/// Age in seconds after which a tab is refreshed behind the rows already shown.
+const HOME_FRESH: i64 = 60 * 60;
+const LIBRARY_FRESH: i64 = 10 * 60;
 const LYRIC_LEAD_MS: i64 = 250;
 const LOGIN_URL: &str = "https://accounts.google.com/ServiceLogin?ltmpl=music&service=youtube&continue=https%3A%2F%2Fmusic.youtube.com%2F";
 
@@ -223,7 +226,7 @@ pub struct Ui {
     /// Pages under an opened collection, with their rows and scroll position.
     stack: Vec<(Page, Vec<ListRow>, i32)>,
     /// Tabs already loaded; tapping the active tab again refreshes it.
-    loaded: Option<HashMap<Tab, Vec<ListRow>>>,
+    loaded: Option<HashMap<Tab, (Vec<ListRow>, i64)>>,
     load: u64,
     now_open: bool,
     panel: Panel,
@@ -295,11 +298,13 @@ impl Ui {
             }
             Ev::Start => {
                 self.visible = true;
+                self.run_web(env, true);
                 self.player_changed(env, p);
                 self.notify(env, MAIN);
             }
             Ev::Stop => {
                 self.visible = false;
+                self.run_web(env, false);
                 cancel(Timer::Tick);
                 art::trim();
             }
@@ -572,13 +577,19 @@ impl Ui {
         self.rows.clear();
         self.page = Some(page.clone());
         if let Page::Tab(tab) = page {
-            if let (false, Some(rows)) = (refresh, self.loaded.as_ref().and_then(|l| l.get(&tab))) {
-                self.rows = rows.clone();
-                return self.render_rows(env);
+            if let (false, Some((rows, age))) = (refresh, self.known(tab)) {
+                self.rows = rows;
+                self.render_rows(env);
+                call!(env, self.view(env, id::LIST), "android/widget/ListView.setSelection(I)V", 0);
+                if age < if tab == Tab::Home { HOME_FRESH } else { LIBRARY_FRESH } {
+                    return;
+                }
             }
         }
-        self.render_rows(env);
-        self.status(env, string::LOADING);
+        if self.rows.is_empty() {
+            self.render_rows(env);
+            self.status(env, string::LOADING);
+        }
         let load = self.load;
         let signed_in = innertube::load_cookie_header().is_some();
         match &page {
@@ -608,11 +619,37 @@ impl Ui {
         });
     }
 
+    /// Rows of a tab seen before, in this run or an earlier one, with their age in seconds.
+    fn known(&mut self, tab: Tab) -> Option<(Vec<ListRow>, i64)> {
+        let (name, _) = tab.browse()?;
+        let now = innertube::now_unix_i64();
+        let loaded = self.loaded.get_or_insert_default();
+        if !loaded.contains_key(&tab) {
+            let (rows, age) = fetch::load_page(name)?;
+            loaded.insert(tab, (rows, now.saturating_sub(age)));
+        }
+        let (rows, when) = &loaded[&tab];
+        Some((rows.clone(), now.saturating_sub(*when)))
+    }
+
     fn rows_loaded(&mut self, env: Env, result: Result<Vec<ListRow>, String>) {
         match result {
             Ok(rows) => {
-                if let (Some(Page::Tab(t)), false) = (&self.page, rows.is_empty()) {
-                    self.loaded.get_or_insert_default().insert(*t, rows.clone());
+                if let Some(Page::Tab(t)) = &self.page {
+                    if let Some((name, _)) = t.browse() {
+                        fetch::save_page(name, &rows);
+                    }
+                    let loaded = self.loaded.get_or_insert_default();
+                    if rows.is_empty() {
+                        loaded.remove(t);
+                    } else {
+                        loaded.insert(*t, (rows.clone(), innertube::now_unix_i64()));
+                    }
+                }
+                let list = self.view(env, id::LIST);
+                let at = call!(env, list, "android/widget/AdapterView.getFirstVisiblePosition()I").int();
+                if !self.rows.is_empty() && at > 0 {
+                    return; // Already scrolling through the previous rows; the new ones wait for the next visit.
                 }
                 self.rows = rows;
                 self.render_rows(env);
@@ -620,6 +657,9 @@ impl Ui {
             }
             Err(e) => {
                 crate::jni::log(&format!("load: {e}"));
+                if !self.rows.is_empty() {
+                    return; // The rows from last time are still useful.
+                }
                 self.retry = true;
                 self.status(env, string::LOAD_FAILED);
             }
@@ -846,6 +886,7 @@ impl Ui {
     /// Everything account-specific on screen is stale now.
     fn identity_changed(&mut self, env: Env) {
         self.loaded = None;
+        fetch::forget_pages();
         let page = match self.stack.first().map(|s| s.0.clone()).or(self.page.clone()) {
             Some(Page::Tab(t)) => Page::Tab(t),
             _ => Page::Tab(Tab::Home),
@@ -1226,9 +1267,23 @@ impl Ui {
         show(env, holder, true);
         call!(env, w, "android/webkit/WebView.loadUrl(Ljava/lang/String;)V", env.str(LOGIN_URL));
         self.web = Some(env.global(w));
+        self.run_web(env, true);
+    }
+
+    /// An unattended page keeps its timers and network going, even with the screen off.
+    fn run_web(&self, env: Env, on: bool) {
+        let Some(w) = &self.web else { return };
+        if on {
+            call!(env, w, "android/webkit/WebView.onResume()V");
+            call!(env, w, "android/webkit/WebView.resumeTimers()V"); // shared by all WebViews
+        } else {
+            call!(env, w, "android/webkit/WebView.onPause()V");
+            call!(env, w, "android/webkit/WebView.pauseTimers()V");
+        }
     }
 
     fn close_web(&mut self, env: Env) {
+        self.run_web(env, false);
         let Some(w) = self.web.take() else { return };
         let holder = self.view(env, id::WEB);
         call!(env, holder, "android/view/ViewGroup.removeAllViews()V");
