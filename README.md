@@ -6,13 +6,21 @@
 
 **A standalone, pure-Rust YouTube Music desktop player.**
 
-[![Release](https://img.shields.io/github/v/release/droopy-snoot/mintube-music?color=2DD4BF&label=release)](https://github.com/droopy-snoot/mintube-music/releases/latest)
-[![Rust](https://img.shields.io/badge/Rust-100%25%20native-F74C00?logo=rust&logoColor=white)](https://www.rust-lang.org/)
-[![Platform](https://img.shields.io/badge/Windows%2011%20%7C%20Linux-x86__64-2DD4BF)](https://github.com/droopy-snoot/mintube-music/releases)
-[![License: MIT](https://img.shields.io/badge/License-MIT-6EE7B7.svg)](LICENSE)
+[![Release](https://img.shields.io/github/v/release/droopy-snoot/mintube-music?color=2DD4BF&label=release&style=flat-square)](https://github.com/droopy-snoot/mintube-music/releases/latest)
+[![Rust](https://img.shields.io/badge/Rust-100%25%20native-F74C00?logo=rust&logoColor=white&style=flat-square)](https://www.rust-lang.org/)
+[![Platform](https://img.shields.io/badge/Windows%2011%20%7C%20Linux-x86__64-2DD4BF?style=flat-square)](https://github.com/droopy-snoot/mintube-music/releases)
+[![Zero Bloat](https://img.shields.io/badge/1.57%20MB-zero%20yt--dlp%20%7C%20zero%20WebView-6EE7B7?style=flat-square)](#why-mintube-music)
+[![License: MIT](https://img.shields.io/badge/License-MIT-A49DAD.svg?style=flat-square)](LICENSE)
 
-*No Electron. No WebView. No `yt-dlp`. No Python. No Node. No Deno.*  
-*Just **1.57 MB** on Windows (**2.3 MB** on Linux) of native Rust — OS TLS, OS image decoding, Sixel album art, synced lyrics, and live media controls.*
+<br />
+
+[Features](#features) &nbsp;·&nbsp; [Screenshots](#screenshots) &nbsp;·&nbsp; [Install](#install) &nbsp;·&nbsp; [Sign-In Guide](#-sign-in-guide-click-the-tiny--key) &nbsp;·&nbsp; [Controls](#controls) &nbsp;·&nbsp; [Build](#build-from-source) &nbsp;·&nbsp; [Security](SECURITY.md)
+
+<br />
+
+<img src="assets/screenshots/hero-showcase.png" alt="MinTube Music 3D parallax showcase" width="100%" />
+
+*No Electron. No WebView. No `yt-dlp`. No Python. No Node. No Deno. 100% Free & Open Source.*
 
 </div>
 
@@ -23,38 +31,51 @@
 | Metric | Electron / Web | MinTube Music `v1.0.0` |
 | --- | --- | --- |
 | **Binary size** | `150–300+ MB` | **`1.57 MB`** (Windows) · **`2.3 MB`** (Linux) |
-| **RAM** | `250–500 MB` | **`~15 MB`** private RAM |
-| **Cold track resolve** | `1–5 s` (Python / `yt-dlp`) | **`205 ms`** median on Linux (`162–602 ms`) · **`287 ms`** on Windows |
+| **Memory** | `250–500 MB` | **`~15 MB`** private RAM |
+| **Cold track resolve** | `1–5 s` (Python / `yt-dlp`) | **`205 ms`** median Linux (`162–602 ms`) · **`287 ms`** Windows |
 | **External runtimes** | Chromium / Python / Node | **None** — uses OS-native APIs directly |
-| **Audio buffer** | Unbounded memory growth | **Sliding HTTP `Range` window** (`512 KB` back / `1 MB` ahead) |
+| **Album art** | Browser GPU compositor | **Lossless Kitty Graphics** (`kitty`/`ghostty`) + **RLE Sixel** (Windows Terminal/`foot`/`wezterm`) |
+| **Audio buffer** | Unbounded growth | **Sliding HTTP `Range` window** (`512 KB` back / `1 MB` ahead) |
+
+---
 
 ## Features
 
-- **Direct InnerTube streaming** — pure-Rust `VISIONOS` + `WEB_REMIX` resolver with persistent URL cache, `visitorData`, and automatic client health cooldowns. Zero `yt-dlp`.
+- **Direct InnerTube streaming** — pure-Rust `VISIONOS` + `WEB_REMIX` resolver with persistent URL caching, `visitorData`, and automatic client health cooldowns. Zero `yt-dlp`.
 - **OS-native HTTP/TLS & image decoding** — `winhttp.dll` + WIC on Windows; keep-alive pooled `libcurl` + `gdk-pixbuf-2.0` on Linux. Zero bundled TLS stacks or image crates.
-- **Bounded-RAM Range audio engine** — chunked HTTP `Range` streaming (`64 KB` first → `256 KB` next) into `symphonia` (`isomp4` + `aac`) + `cpal`, with live 3-band EQ, 16-bar waveform, gapless queue prefetch, instant rewind/skip via generation-guarded `Range` jumps, and Bluetooth multipoint device hot-swap.
-- **Full-color Sixel art** — pure-Rust median-cut + Floyd-Steinberg RLE Sixel encoder rendering centered `200×200` hero covers and `20×20` picker miniatures.
-- **Synced lyrics (`LRCLIB`)** — timestamped LRC highlighting with `+250 ms` anticipation, smooth auto-scroll (yields to manual scroll), exact click-to-seek, and automatic fallback to YouTube Music lyrics.
-- **Zero-WebView sign-in & credential refresh** — opens your normal private/incognito browser (with automatic fallback if a browser fails to launch), signs requests with `SAPISIDHASH` + `SAPISID1PHASH` + `SAPISID3PHASH`, rotates tokens silently via `RotateCookies` / `music.youtube.com` `Set-Cookie`, and checks live account & YouTube Premium status.
-- **Native desktop chrome & media keys** — borderless dark `#131115` window with slim Win32/DWM grabber bar + Windows SMTC on Windows, and auto-detected borderless terminal (`kitty`, `ghostty`, `foot`, `wezterm`, `alacritty`, etc.) + DBus MPRIS on Linux.
-- **Offline downloads** — press `d` on any track to save `.m4a` to `~/Music/mintube/` for instant offline playback.
+- **Bounded-RAM Range audio engine** — chunked HTTP `Range` streaming (`64 KB` first → `256 KB` next) into `symphonia` (`isomp4` + `aac`) + `cpal`, with live 3-band EQ, 16-bar waveform, gapless queue prefetch, generation-guarded `Range` seeks, and Bluetooth multipoint hot-swap.
+- **Pixel-sharp album art & thumbnails** — auto-detects **Kitty Graphics Protocol** (lossless 32-bit RGBA) on `kitty`/`ghostty` and falls back to **pure-Rust median-cut + Floyd-Steinberg RLE Sixel** on Windows Terminal `1.22+`, `foot`, and `wezterm`.
+- **Synced lyrics (`LRCLIB`)** — timestamped LRC highlighting with `+250 ms` anticipation, smooth auto-scroll (yields to manual scroll), exact click-to-seek, and fallback to YouTube Music lyrics.
+- **One-click `⚷` Sign-In Modal (Zero WebView)** — no terminal commands needed! Click the tiny `⚷` key in the bottom-left corner for a guided in-app sign-in card with automatic private browser launch, clipboard paste & auto-clear, live `RotateCookies` / `music.youtube.com` credential rotation, and YouTube Premium status detection.
+- **Native desktop chrome & media keys** — borderless dark `#131115` window with slim Win32/DWM grabber bar + Windows SMTC on Windows, and auto-detected borderless terminal + DBus MPRIS on Linux.
+- **Offline downloads** — press `d` on any track to save `.m4a` to `~/Music/mintube/`.
 
-## Architecture
+---
 
-```mermaid
-flowchart LR
-    U["mintube-music<br/>(Borderless Dark Launcher)"] --> C["mintube-core<br/>(Pure-Rust TUI + Engine)"]
-    C --> HTTP["OS HTTP/TLS<br/>winhttp.dll / libcurl"]
-    C --> IMG["OS Image Decode<br/>WIC / gdk-pixbuf-2.0"]
-    IMG --> SIX["Pure-Rust Sixel<br/>200x200 + 20x20 minis"]
-    HTTP --> IT["InnerTube + Auth<br/>SAPISID{,1P,3P}HASH"]
-    HTTP --> LRC["LRCLIB<br/>Synced LRC Lyrics"]
-    HTTP --> BUF["Sliding Range Buffer<br/>512 KB back / 1 MB ahead"]
-    BUF --> AUD["symphonia + cpal<br/>AAC + EQ + Hot-swap"]
-    C --> MC["SMTC / MPRIS<br/>(souvlaki)"]
-```
+## Screenshots
 
-## Quick Install
+<table>
+  <tr>
+    <td width="50%" align="center">
+      <img src="assets/screenshots/now-playing.png" alt="Now Playing with album art and synced LRCLIB lyrics" /><br />
+      <sub><b>Now Playing</b> — Lossless album cover, 20 thumbnails, <code>378 ms</code> resolve, <code>Lyrics · SYNC</code></sub>
+    </td>
+    <td width="50%" align="center">
+      <img src="assets/screenshots/player.png" alt="Search results and library sidebar" /><br />
+      <sub><b>Search &amp; Browse</b> — Instant results, sidebar nav, tiny <code>⚷</code> sign-in key at bottom-left</sub>
+    </td>
+  </tr>
+  <tr>
+    <td colspan="2" align="center">
+      <img src="assets/screenshots/signin-modal.png" alt="In-app guided Sign-In modal" width="76%" /><br />
+      <sub><b>Built-in Sign-In Modal</b> — Click the little <code>⚷</code> key (or press <code>K</code>) to unlock Home, Playlists, Fav &amp; YouTube Premium</sub>
+    </td>
+  </tr>
+</table>
+
+---
+
+## Install
 
 ### Linux / Unix (one-liner)
 
@@ -62,9 +83,8 @@ flowchart LR
 curl -fsSL https://raw.githubusercontent.com/droopy-snoot/mintube-music/main/scripts/get.sh | sh
 ```
 
-Options: `--method auto|release|source`, `--version v1.0.0`, `--dry-run`, `--uninstall`.
-
-**Runtime libraries on Linux:** `libcurl`, `gdk-pixbuf-2.0`, `libasound2` (ALSA), `libdbus-1` (MPRIS), and a Sixel-capable terminal (`kitty`, `foot`, `wezterm`, `ghostty`).
+Supports `--method auto|release|source`, `--version v1.0.0`, `--dry-run`, and `--uninstall`.  
+**Runtime libraries:** `libcurl`, `gdk-pixbuf-2.0`, `libasound2` (ALSA), `libdbus-1` (MPRIS), plus a graphics terminal (`kitty`, `ghostty`, `foot`, or `wezterm`).
 
 ### Windows (PowerShell one-liner)
 
@@ -73,68 +93,100 @@ irm https://raw.githubusercontent.com/droopy-snoot/mintube-music/main/scripts/ge
 ```
 
 Automatically picks **Scoop** → **WinGet** → **Chocolatey** → **SHA-256 verified GitHub Release setup `.exe`**.  
-Options: `-Method auto|winget|scoop|choco|release`, `-Version v1.0.0`, `-DryRun`, `-Uninstall`.
+Supports `-Method auto|winget|scoop|choco|release`, `-Version v1.0.0`, `-DryRun`, and `-Uninstall`.  
+**Requirements:** Windows 11 with [Windows Terminal](https://github.com/microsoft/terminal) (`wt.exe` 1.22+ for Sixel). Zero external runtimes needed.
 
-**Requirements on Windows:** Windows 11 with [Windows Terminal](https://github.com/microsoft/terminal) (`wt.exe` 1.22+ for Sixel). Zero external runtimes needed.
-
-### Package Managers & Releases
+### Direct Downloads & Package Managers
 
 | Platform | Method |
 | --- | --- |
-| **Windows Installer** | Download `mintube-music-v1.0.0-x86_64-windows-setup.exe` from [Releases](https://github.com/droopy-snoot/mintube-music/releases) (per-user, no admin) |
-| **Windows Portable** | Extract `mintube-music-v1.0.0-x86_64-windows.zip` and run `.\install.ps1` |
+| **Windows Installer** | [`mintube-music-v1.0.0-x86_64-windows-setup.exe`](https://github.com/droopy-snoot/mintube-music/releases/latest) (per-user, no admin) |
+| **Windows Portable** | [`mintube-music-v1.0.0-x86_64-windows.zip`](https://github.com/droopy-snoot/mintube-music/releases/latest) → run `.\install.ps1` |
 | **Scoop** | `scoop install https://raw.githubusercontent.com/droopy-snoot/mintube-music/main/packaging/scoop/mintube-music.json` |
-| **Chocolatey** | `choco install mintube-music` (manifest in `packaging/chocolatey/`) |
-| **WinGet** | Manifest in `packaging/winget/droopy-snoot.MinTubeMusic.yaml` |
-| **Linux `.tar.gz`** | Extract `mintube-music-v1.0.0-x86_64-linux.tar.gz` and run `./install.sh` |
+| **Chocolatey** | `choco install mintube-music` (`packaging/chocolatey/`) |
+| **WinGet** | `packaging/winget/droopy-snoot.MinTubeMusic.yaml` |
+| **Linux `.tar.gz`** | [`mintube-music-v1.0.0-x86_64-linux.tar.gz`](https://github.com/droopy-snoot/mintube-music/releases/latest) → run `./install.sh` |
 
-Verify downloads against `SHA256SUMS.txt` attached to every release.
+Every release includes `SHA256SUMS.txt` for integrity verification.
 
-## Sign In & YouTube Premium
+---
 
-Guest search works immediately without an account. To unlock **Home, Playlists, Fav, Albums, followed Artists, and YouTube Premium status**:
+## ⚷ Sign-In Guide (Click the Tiny Key)
 
-```sh
-mintube-core login        # opens incognito/private browser (zero WebView), saves cookies (0600)
-mintube-core auth-status  # prints live account & Premium status
-mintube-core refresh      # rotates session cookies via RotateCookies / music.youtube.com
-mintube-core logout       # removes cookies.txt safely
-```
+Guest search works right away with no account. To unlock **Home, Playlists, Fav, Albums, followed Artists, and YouTube Premium**:
 
-After copying your raw `Cookie:` header value from DevTools (**F12 → Network → reload → Cookie → Copy Value**) and pasting it into `mintube-core login`, **close the private window without signing out** to avoid concurrent cookie rotation conflicts. Never share or commit `cookies.txt`.
+1. **Click the little `⚷` key** in the bottom-left corner next to `● Guest` (or press **`K`**).
+2. Click **`[1] ↗ Browser`** — opens a clean **Private / Incognito** window at `music.youtube.com` (automatically falls back to another browser if your default fails to launch). Sign in normally.
+3. Follow the numbered mint circles below to copy your **`Cookie`** value:
+
+<div align="center">
+  <img src="assets/screenshots/f12-guide.png" alt="Annotated step-by-step F12 DevTools guide to copy the Cookie header" width="96%" />
+</div>
+
+4. **Close the private window *without* signing out** (so your browser doesn't conflict with background cookie rotation).
+5. Back in MinTube Music, click **`[2] Paste & Sign In`** — it validates `SAPISID=`, saves securely (`0600`), **clears your clipboard immediately**, verifies your account & Premium status, and loads **Home**!
+
+> [!CAUTION]
+> **Never share, screenshot, or commit your `Cookie` value or `cookies.txt`.** MinTube Music never logs secret cookie values and automatically clears your clipboard after saving.
+
+---
 
 ## Controls
 
 | Key / Mouse | Action | Key / Mouse | Action |
 | --- | --- | --- | --- |
-| `1`–`8` / `Tab` | Switch source | `Space` | Play / Pause |
-| `j` / `k` / `↑` / `↓` | Move selection | `n` / `p` | Next / Previous track |
-| `g` / `G` | Top / Bottom | `f` / `b` | Seek `+5s` / `-5s` |
-| `Enter` / `l` / Click | Play / Open | `+` / `-` / `m` | Volume up / down / mute |
-| `Esc` / `h` | Back | `s` / `r` | Shuffle / Repeat (`Off`/`All`/`One`) |
-| `S` / `/` | Search / Filter | `a` / `e` / `C` | Queue / Play next / Clear queue |
-| `y` / `u` | Toggle panel / Lyrics ↔ Up Next | `d` | Save offline (`.m4a`) |
-| `[` / `]` / Wheel | Scroll lyrics | Click lyric / bar | Exact seek |
-| `?` / `q` | Help / Quit | Hover + Scroll | Volume slider |
+| `K` / Click **`⚷`** | Open Sign-In / Account modal | `Space` | Play / Pause |
+| `1`–`8` / `Tab` | Switch source | `n` / `p` | Next / Previous track |
+| `j` / `k` / `↑` / `↓` | Move selection | `f` / `b` | Seek `+5s` / `-5s` |
+| `g` / `G` | Top / Bottom | `+` / `-` / `m` | Volume up / down / mute |
+| `Enter` / `l` / Click | Play / Open | `s` / `r` | Shuffle / Repeat (`Off`/`All`/`One`) |
+| `Esc` / `h` | Back | `a` / `e` / `C` | Queue / Play next / Clear queue |
+| `S` / `/` | Search / Filter | `d` | Save offline (`.m4a`) |
+| `y` / `u` | Toggle panel / Lyrics ↔ Up Next | Click lyric / bar | Exact seek |
+| `[` / `]` / Wheel | Scroll lyrics | Hover + Scroll | Volume slider |
+| `?` / `q` | Help / Quit | | |
 
-## CLI Subcommands
+---
+
+## Architecture
+
+```mermaid
+flowchart LR
+    U["mintube-music<br/>(Borderless Dark Launcher)"] --> C["mintube-core<br/>(Pure-Rust TUI + Engine)"]
+    C --> HTTP["OS HTTP/TLS<br/>winhttp.dll / libcurl"]
+    C --> IMG["OS Image Decode<br/>WIC / gdk-pixbuf-2.0"]
+    IMG --> GFX["Lossless Kitty Graphics<br/>&amp; RLE Sixel Art"]
+    HTTP --> IT["InnerTube + Auth<br/>SAPISID{,1P,3P}HASH"]
+    HTTP --> LRC["LRCLIB<br/>Synced LRC Lyrics"]
+    HTTP --> BUF["Sliding Range Buffer<br/>512 KB back / 1 MB ahead"]
+    BUF --> AUD["symphonia + cpal<br/>AAC + EQ + Hot-swap"]
+    C --> MC["SMTC / MPRIS<br/>(souvlaki)"]
+```
+
+<details>
+<summary><b>CLI Subcommands (Optional)</b></summary>
 
 ```sh
 mintube-music                # Launch borderless dark window running mintube-core
-mintube-music --print-cmd    # (Linux) Preview detected terminal launch command
-mintube-core                 # Launch TUI directly in the current terminal
+mintube-music --print-cmd    # (Linux) Preview detected terminal command
+mintube-core                 # Launch TUI directly in current terminal
 mintube-core bench [query]   # Benchmark live InnerTube + HTTP Range latency
-mintube-core resolve <id>    # Print resolved direct stream metadata
+mintube-core resolve <id>    # Print resolved stream metadata
 mintube-core play <id>       # Headless single-track playback
-mintube-core login           # Guided zero-WebView sign-in
-mintube-core auth-status     # Live session & Premium check
+mintube-core login           # Terminal sign-in alternative
+mintube-core auth-status     # Check live session & YouTube Premium status
 mintube-core refresh         # Rotate & persist session cookies
 mintube-core logout          # Remove saved cookies
 ```
 
+</details>
+
+---
+
 ## Build from Source
 
-### Linux
+<details>
+<summary><b>Linux (Debian / Ubuntu / Arch / Fedora)</b></summary>
 
 ```sh
 # Debian/Ubuntu: sudo apt install pkg-config libasound2-dev libdbus-1-dev libcurl4-openssl-dev libgdk-pixbuf-2.0-dev
@@ -148,7 +200,10 @@ cargo build --release --locked --manifest-path mintube-core/Cargo.toml
 ./scripts/install.sh
 ```
 
-### Windows (MSVC)
+</details>
+
+<details>
+<summary><b>Windows (MSVC)</b></summary>
 
 ```powershell
 cargo test --locked
@@ -158,34 +213,17 @@ cargo build --release --locked --manifest-path mintube-core\Cargo.toml
 .\scripts\package.ps1
 ```
 
-## Project Layout
+</details>
 
-```text
-mintube-music/
-├── .github/workflows/release.yml   # Windows & Linux CI builds + SHA256SUMS.txt release
-├── assets/                         # mintube.ico & mintube.png
-├── mintube-core/                   # Standalone pure-Rust player engine & TUI
-│   └── src/
-│       ├── audio.rs                # Sliding-window Range HTTP + symphonia + cpal + EQ
-│       ├── auth.rs                 # SAPISID{,1P,3P}HASH, Set-Cookie rotation, Premium check
-│       ├── bar.rs                  # Native Win32/DWM grabber bar + SMTC hwnd
-│       ├── browser_login.rs        # Zero-WebView private browser launcher w/ crash fallback
-│       ├── http.rs                 # OS-native HTTP/TLS (winhttp.dll / pooled libcurl)
-│       ├── img.rs                  # OS-native image decoder (WIC / gdk-pixbuf-2.0)
-│       ├── innertube.rs            # InnerTube resolver, browse, search, LRCLIB synced lyrics
-│       ├── main.rs                 # CLI entrypoint
-│       ├── sixel.rs                # Pure-Rust median-cut + RLE Sixel encoder
-│       └── tui.rs                  # ratatui UI, Sixel blit, lyrics, SMTC/MPRIS
-├── packaging/                      # Inno Setup, Scoop, Chocolatey, WinGet, .desktop
-├── scripts/                        # get.sh, get.ps1, install/uninstall, package.ps1
-└── src/                            # Native borderless launcher (Win32/DWM & Linux terminals)
-```
+---
 
 ## Uninstall
 
 - **Linux:** `./scripts/get.sh --uninstall` (or `./scripts/uninstall.sh`)
 - **Windows:** `.\scripts\get.ps1 -Uninstall` (or **Settings → Apps → MinTube Music**)
 
-## License
+---
 
-Released under the [MIT License](LICENSE). See [SECURITY.md](SECURITY.md) for security model and vulnerability reporting.
+## License & Security
+
+Released under the [MIT License](LICENSE). See [SECURITY.md](SECURITY.md) for the security model, `cookies.txt` protection, and responsible disclosure.

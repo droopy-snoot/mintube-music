@@ -26,6 +26,7 @@ const PREBUFFER_MAX_SAMPLES: usize = 48_000; // ~0.5s stereo PCM (192 KB instead
 const WINDOW_BACK_BYTES: u64 = 512 * 1024; // Keep 512 KB behind cursor for small seeks / probes
 const WINDOW_AHEAD_BYTES: u64 = 1024 * 1024; // Pause downloader when 1 MB ahead of cursor
 const WINDOW_TRIM_STEP: usize = 256 * 1024; // Batch front compaction to avoid O(n) drain per read
+const SEEK_WAIT_AHEAD_BYTES: u64 = 512 * 1024; // Wait for in-flight sequential chunk instead of aborting
 
 struct SharedBuffer {
     base: u64,
@@ -148,9 +149,15 @@ impl Seek for HttpProgressiveSource {
             cv.notify_all();
             return Ok(target_u);
         }
-        // Out-of-window seek (big skip forward or rewind past retained 512 KB): jump window via Range.
-        guard.jump_to(target_u);
+        // Near-ahead seek (e.g. MP4 box/moof probe skipping a few KB): let the in-flight sequential
+        // chunk finish instead of aborting & re-issuing a new HTTP Range request!
+        let near_ahead = target_u > guard.end() && target_u <= guard.end().saturating_add(SEEK_WAIT_AHEAD_BYTES);
+        if !near_ahead {
+            // Real out-of-window seek (big skip forward or rewind past retained 512 KB): jump window via Range.
+            guard.jump_to(target_u);
+        }
         self.pos = target_u;
+        guard.read_pos = target_u;
         cv.notify_all();
 
         let deadline = Instant::now() + Duration::from_secs(10);
@@ -471,6 +478,15 @@ fn spawn_downloader(
                 }
             }
             let status = resp.status();
+            if status >= 400 {
+                let (lock, cv) = &*dl_shared;
+                let mut guard = lock.lock().unwrap_or_else(|e| e.into_inner());
+                if guard.generation == my_gen {
+                    guard.failed = true;
+                    cv.notify_all();
+                }
+                continue;
+            }
             let mut reader = resp.into_reader();
             let mut got_this_chunk = 0u64;
             let mut aborted_by_seek = false;

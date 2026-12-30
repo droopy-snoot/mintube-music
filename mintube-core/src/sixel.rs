@@ -112,6 +112,79 @@ fn push_rle(out: &mut String, ch: u8, count: usize) {
     }
 }
 
+/// Returns true when the terminal supports the Kitty Graphics Protocol natively (true 32-bit RGBA).
+pub fn use_kitty_graphics() -> bool {
+    if std::env::var_os("KITTY_WINDOW_ID").is_some()
+        || std::env::var_os("GHOSTTY_RESOURCES_DIR").is_some()
+    {
+        return true;
+    }
+    let term = std::env::var("TERM").unwrap_or_default().to_ascii_lowercase();
+    let prog = std::env::var("TERM_PROGRAM")
+        .unwrap_or_default()
+        .to_ascii_lowercase();
+    term.contains("kitty") || term.contains("ghostty") || prog == "kitty" || prog == "ghostty"
+}
+
+const B64: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+
+fn base64_encode(input: &[u8]) -> String {
+    let mut out = String::with_capacity((input.len() + 2) / 3 * 4);
+    let mut i = 0;
+    while i < input.len() {
+        let b0 = input[i];
+        let b1 = if i + 1 < input.len() { input[i + 1] } else { 0 };
+        let b2 = if i + 2 < input.len() { input[i + 2] } else { 0 };
+        out.push(B64[(b0 >> 2) as usize] as char);
+        out.push(B64[(((b0 & 0x03) << 4) | (b1 >> 4)) as usize] as char);
+        if i + 1 < input.len() {
+            out.push(B64[(((b1 & 0x0f) << 2) | (b2 >> 6)) as usize] as char);
+        } else {
+            out.push('=');
+        }
+        if i + 2 < input.len() {
+            out.push(B64[(b2 & 0x3f) as usize] as char);
+        } else {
+            out.push('=');
+        }
+        i += 3;
+    }
+    out
+}
+
+/// Encode an RGBA image using the Kitty Graphics Protocol (lossless 32-bit RGBA, chunked at 4096 B).
+pub fn encode_kitty(img: &RgbaImage, id: u32, cols: u16, rows: u16) -> String {
+    use std::fmt::Write;
+    let b64 = base64_encode(&img.data);
+    let mut out = String::with_capacity(b64.len() + 128);
+    let chunks: Vec<&str> = b64
+        .as_bytes()
+        .chunks(4096)
+        .map(|c| std::str::from_utf8(c).unwrap_or(""))
+        .collect();
+    for (idx, chunk) in chunks.iter().enumerate() {
+        let more = if idx + 1 < chunks.len() { 1 } else { 0 };
+        if idx == 0 {
+            let _ = write!(
+                out,
+                "\x1b_Ga=T,f=32,s={},v={},c={cols},r={rows},i={id},C=1,q=2,m={more};{chunk}\x1b\\",
+                img.width, img.height
+            );
+        } else {
+            let _ = write!(out, "\x1b_Gm={more};{chunk}\x1b\\");
+        }
+    }
+    out
+}
+
+pub fn kitty_delete_all() -> &'static str {
+    "\x1b_Ga=d,d=A,q=2\x1b\\"
+}
+
+pub fn kitty_delete_id(id: u32) -> String {
+    format!("\x1b_Ga=d,d=I,i={id},q=2\x1b\\")
+}
+
 /// Encode a square RGBA image as a full-color RLE Sixel sequence matted onto `matte_rgb`.
 pub fn encode_sixel(img: &RgbaImage, matte_rgb: [u8; 3]) -> String {
     encode_sixel_opts(img, MAX_COLORS, matte_rgb)
@@ -257,5 +330,20 @@ mod tests {
         let m = encode_sixel_mini(&mini, [0x13, 0x11, 0x15]);
         assert!(m.starts_with("\x1bP0;1;0q\"1;1;20;20"));
         assert!(m.ends_with("\x1b\\"));
+    }
+
+    #[test]
+    fn encodes_valid_kitty_graphics_and_base64() {
+        assert_eq!(base64_encode(b"Man"), "TWFu");
+        assert_eq!(base64_encode(b"Ma"), "TWE=");
+        assert_eq!(base64_encode(b"M"), "TQ==");
+        let img = RgbaImage {
+            width: 2,
+            height: 2,
+            data: vec![255u8; 16],
+        };
+        let k = encode_kitty(&img, 42, 2, 1);
+        assert!(k.starts_with("\x1b_Ga=T,f=32,s=2,v=2,c=2,r=1,i=42,C=1,q=2,m=0;"));
+        assert!(k.ends_with("\x1b\\"));
     }
 }

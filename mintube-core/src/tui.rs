@@ -24,8 +24,11 @@ use souvlaki::{
 use unicode_width::UnicodeWidthStr;
 
 use crate::audio::{AudioEngine, PlaybackSnapshot};
-use crate::auth::{check_auth_status, rotate_cookies, AuthStatus, RotateResult};
+use crate::auth::{
+    check_auth_status, delete_cookie, rotate_cookies, save_cookie, AuthStatus, RotateResult,
+};
 use crate::bar::BarHandle;
+use crate::browser_login::open_incognito_music;
 use crate::img::decode_to_square_rgba;
 use crate::innertube::{
     download_track, ensure_visitor_data, fetch_browse_rows, fetch_cover_bytes,
@@ -33,7 +36,10 @@ use crate::innertube::{
     load_cookie_header, load_volume_pct, local_download_for, make_agent, resolve_track,
     save_volume_pct, search_songs, CachedUrl, ListRow, LyricLine, LyricsData, Track, CLIENTS,
 };
-use crate::sixel::{encode_sixel, encode_sixel_mini};
+use crate::sixel::{
+    encode_kitty, encode_sixel, encode_sixel_mini, kitty_delete_all, kitty_delete_id,
+    use_kitty_graphics,
+};
 
 const LOGO_BYTES: &[u8] = include_bytes!("../assets/mintube.png");
 const BG_RGB: [u8; 3] = [0x13, 0x11, 0x15];
@@ -165,6 +171,12 @@ struct StreamMeta {
     cached: bool,
 }
 
+#[derive(Clone)]
+enum EncodedArt {
+    Sixel(String),
+    Kitty(crate::img::RgbaImage),
+}
+
 enum BgEvent {
     Loaded {
         source: Source,
@@ -178,13 +190,18 @@ enum BgEvent {
         auto_play: bool,
     },
     Lyrics(String, Option<LyricsData>),
-    Cover(String, u32, String, String), // (id, side_px, hero_sixel, mini_sixel)
-    MiniCover(String, String),
+    Cover(String, u32, EncodedArt, Option<EncodedArt>), // (id, side_px, hero, mini)
+    MiniCover(String, EncodedArt),
     Media(MediaControlEvent),
     Downloaded(Result<String, String>),
     AuthChecked {
         status: AuthStatus,
         rotated_cookie: Option<String>,
+    },
+    BrowserOpened(Result<&'static str, String>),
+    LoginComplete {
+        cookie: String,
+        status: AuthStatus,
     },
 }
 
@@ -194,6 +211,14 @@ struct App {
     search_query: String,
     filter_text: String,
     show_help: bool,
+    show_login: bool,
+    login_msg: String,
+    login_err: bool,
+    login_busy: bool,
+    last_auth_row: Rect,
+    auth_hovered: bool,
+    last_login_btns: [Rect; 4], // [Open Browser, Paste & Sign In, Refresh, Sign Out]
+    last_login_close: Rect,
     show_right: bool,
     right_tab: RightTab,
     lyrics_track_id: Option<String>,
@@ -204,13 +229,14 @@ struct App {
     lyrics_wrap_w: usize,
     lyrics_scroll: usize,
     logo_mini: Vec<Line<'static>>,
-    cover_sixel: Option<(String, u32, String)>,
-    mini_sixels: HashMap<String, String>,
+    cover_sixel: Option<(String, u32, EncodedArt)>,
+    mini_sixels: HashMap<String, EncodedArt>,
+    kitty_gfx: bool,
     mini_requested: HashSet<String>,
     mini_tx: Sender<(String, Option<String>)>,
     last_mini_rows: HashMap<u16, (u16, String, bool, bool)>,
     last_show_minis: bool,
-    logo_sixel: Option<(u32, String)>,
+    logo_sixel: Option<(u32, EncodedArt)>,
     last_sixel_key: Option<(String, Rect, u32)>,
     last_art_area: Rect,
     busy: bool,
@@ -253,16 +279,22 @@ impl App {
         // Single background worker fetches tiny 64px thumbs so scrolling never spawns thread storms.
         let (mini_tx, mini_rx) = mpsc::channel::<(String, Option<String>)>();
         let mini_out = tx.clone();
+        let kitty_gfx = use_kitty_graphics();
         thread::spawn(move || {
             let agent = make_agent();
             while let Ok((id, thumb_url)) = mini_rx.recv() {
                 let Some(bytes) = fetch_mini_cover_bytes(&agent, &id, thumb_url.as_deref()) else {
                     continue;
                 };
-                let Some(img) = decode_to_square_rgba(&bytes, 20) else {
+                let side = if kitty_gfx { 48 } else { 20 };
+                let Some(img) = decode_to_square_rgba(&bytes, side) else {
                     continue;
                 };
-                let encoded = encode_sixel_mini(&img, BG_RGB);
+                let encoded = if kitty_gfx {
+                    EncodedArt::Kitty(img)
+                } else {
+                    EncodedArt::Sixel(encode_sixel_mini(&img, BG_RGB))
+                };
                 let _ = mini_out.send(BgEvent::MiniCover(id, encoded));
             }
         });
@@ -289,6 +321,14 @@ impl App {
             search_query: String::new(),
             filter_text: String::new(),
             show_help: false,
+            show_login: false,
+            login_msg: String::new(),
+            login_err: false,
+            login_busy: false,
+            last_auth_row: Rect::default(),
+            auth_hovered: false,
+            last_login_btns: [Rect::default(); 4],
+            last_login_close: Rect::default(),
             show_right: true,
             right_tab: RightTab::Lyrics,
             lyrics_track_id: None,
@@ -301,6 +341,7 @@ impl App {
             logo_mini,
             cover_sixel: None,
             mini_sixels: HashMap::new(),
+            kitty_gfx,
             mini_requested: HashSet::new(),
             mini_tx,
             last_mini_rows: HashMap::new(),
@@ -393,6 +434,102 @@ impl App {
                 rotated_cookie,
             });
         });
+    }
+
+    fn open_login_modal(&mut self) {
+        self.show_help = false;
+        self.show_login = true;
+        self.last_sixel_key = None;
+        self.last_mini_rows.clear();
+        if self.login_msg.is_empty() {
+            self.login_msg = "Click [1] Browser, sign in, copy Cookie header, then Paste & Sign In.".to_owned();
+            self.login_err = false;
+        }
+    }
+
+    fn spawn_open_browser(&mut self) {
+        self.login_busy = true;
+        self.login_err = false;
+        self.login_msg = "Opening private browser…".to_owned();
+        let tx = self.tx.clone();
+        thread::spawn(move || {
+            let _ = tx.send(BgEvent::BrowserOpened(open_incognito_music()));
+        });
+    }
+
+    fn login_from_clipboard(&mut self) {
+        let raw = match read_clipboard() {
+            Ok(s) => s,
+            Err(e) => {
+                self.login_err = true;
+                self.login_msg = e;
+                return;
+            }
+        };
+        let saved = save_cookie(&raw);
+        let mut bytes = raw.into_bytes();
+        bytes.fill(0);
+        match saved {
+            Ok(_) => {
+                clear_clipboard();
+                let Some(cookie) = load_cookie_header() else {
+                    self.login_err = true;
+                    self.login_msg = "Saved cookie could not be read back.".to_owned();
+                    return;
+                };
+                self.login_busy = true;
+                self.login_err = false;
+                self.login_msg = "Verifying sign-in with YouTube Music…".to_owned();
+                let tx = self.tx.clone();
+                let vd = self.visitor_data.clone();
+                thread::spawn(move || {
+                    let agent = make_agent();
+                    let mut cache = load_cache();
+                    let mut active_vd = vd;
+                    if active_vd.is_none() {
+                        ensure_visitor_data(&agent, &mut cache, Some(&cookie));
+                        active_vd = cache.visitor_data.clone();
+                    }
+                    let (status, rotated) = check_auth_status(
+                        &agent,
+                        Some(&cookie),
+                        active_vd.as_deref(),
+                        CLIENTS[3].user_agent,
+                        CLIENTS[3].client_id,
+                        CLIENTS[3].version,
+                    );
+                    let final_cookie = rotated.map(|(c, _)| c).unwrap_or(cookie);
+                    let _ = tx.send(BgEvent::LoginComplete {
+                        cookie: final_cookie,
+                        status,
+                    });
+                });
+            }
+            Err(e) => {
+                self.login_err = true;
+                self.login_msg = e;
+            }
+        }
+    }
+
+    fn sign_out_in_app(&mut self) {
+        match delete_cookie() {
+            Ok(_) => {
+                self.cookie = None;
+                self.auth_status = AuthStatus::Guest;
+                self.login_err = false;
+                self.login_msg = "Signed out. Saved cookies removed.".to_owned();
+                self.set_status("Signed out", false);
+                for src in [Source::Home, Source::Playlists, Source::Fav, Source::Albums, Source::Artists] {
+                    self.lists[src.index()].clear();
+                }
+                self.switch_source(Source::Search);
+            }
+            Err(e) => {
+                self.login_err = true;
+                self.login_msg = e;
+            }
+        }
     }
 
     fn visible_rows(&self) -> Vec<ListRow> {
@@ -563,10 +700,15 @@ impl App {
         if self.cover_sixel.as_ref().map(|(id, _, _)| id.as_str()) == Some(track.id.as_str()) {
             return;
         }
-        let side_px = ((self.last_art_area.width.saturating_sub(4) as u32) / 2)
-            .min(self.last_art_area.height as u32)
-            .clamp(4, 10)
-            * 20;
+        let side_px = if self.kitty_gfx {
+            240
+        } else {
+            ((self.last_art_area.width.saturating_sub(4) as u32) / 2)
+                .min(self.last_art_area.height as u32)
+                .clamp(4, 10)
+                * 20
+        };
+        let kitty_gfx = self.kitty_gfx;
         let tx = self.tx.clone();
         thread::spawn(move || {
             let agent = make_agent();
@@ -576,10 +718,15 @@ impl App {
             let Some(img) = decode_to_square_rgba(&bytes, side_px) else {
                 return;
             };
-            let hero = encode_sixel(&img, BG_RGB);
-            let mini = decode_to_square_rgba(&bytes, 20)
-                .map(|m| encode_sixel_mini(&m, BG_RGB))
-                .unwrap_or_default();
+            let (hero, mini) = if kitty_gfx {
+                let mini_img = decode_to_square_rgba(&bytes, 48).map(EncodedArt::Kitty);
+                (EncodedArt::Kitty(img), mini_img)
+            } else {
+                let hero = EncodedArt::Sixel(encode_sixel(&img, BG_RGB));
+                let mini = decode_to_square_rgba(&bytes, 20)
+                    .map(|m| EncodedArt::Sixel(encode_sixel_mini(&m, BG_RGB)));
+                (hero, mini)
+            };
             let _ = tx.send(BgEvent::Cover(track.id, side_px, hero, mini));
         });
     }
@@ -914,11 +1061,11 @@ impl App {
                     }
                 }
                 BgEvent::Cover(id, side_px, hero, mini) => {
-                    if !mini.is_empty() {
+                    if let Some(m) = mini {
                         if self.mini_sixels.len() >= 96 {
                             self.mini_sixels.clear();
                         }
-                        self.mini_sixels.insert(id.clone(), mini);
+                        self.mini_sixels.insert(id.clone(), m);
                     }
                     if self.current.as_ref().map(|t| t.id.as_str()) == Some(id.as_str()) {
                         self.cover_sixel = Some((id, side_px, hero));
@@ -978,9 +1125,70 @@ impl App {
                         self.cookie = Some(fresh);
                     }
                     if matches!(status, AuthStatus::Expired { .. }) {
-                        self.set_status("Session expired · run mintube-core login", true);
+                        self.set_status("Session expired · click ⚷ to sign in", true);
+                        if self.show_login {
+                            self.login_err = true;
+                            self.login_msg = "Session expired. Follow steps 1–3 to sign in again.".to_owned();
+                        }
+                    } else if self.show_login {
+                        self.login_err = false;
+                        self.login_msg = match &status {
+                            AuthStatus::SignedIn {
+                                is_premium: true,
+                                account_name,
+                            } => format!(
+                                "Signed in as {} · Premium active!",
+                                account_name.as_deref().unwrap_or("Account")
+                            ),
+                            AuthStatus::SignedIn { account_name, .. } => format!(
+                                "Signed in as {} · credentials refreshed.",
+                                account_name.as_deref().unwrap_or("Account")
+                            ),
+                            _ => "Session updated.".to_owned(),
+                        };
                     }
                     self.auth_status = status;
+                    self.login_busy = false;
+                }
+                BgEvent::BrowserOpened(Ok(label)) => {
+                    self.login_busy = false;
+                    self.login_err = false;
+                    self.login_msg = format!("Opened {label}. Sign in, copy Cookie (F12), then click Paste.");
+                }
+                BgEvent::BrowserOpened(Err(e)) => {
+                    self.login_busy = false;
+                    self.login_err = true;
+                    self.login_msg = truncate_w(&e, 58);
+                }
+                BgEvent::LoginComplete { cookie, status } => {
+                    self.login_busy = false;
+                    self.cookie = Some(cookie);
+                    let ok = matches!(status, AuthStatus::SignedIn { .. });
+                    self.auth_status = status.clone();
+                    if ok {
+                        self.login_err = false;
+                        let label = match &status {
+                            AuthStatus::SignedIn {
+                                account_name,
+                                is_premium: true,
+                            } => format!(
+                                "Signed in as {} · Premium! Loading Home…",
+                                account_name.as_deref().unwrap_or("Account")
+                            ),
+                            AuthStatus::SignedIn { account_name, .. } => format!(
+                                "Signed in as {}! Clipboard cleared. Loading Home…",
+                                account_name.as_deref().unwrap_or("Account")
+                            ),
+                            _ => "Signed in!".to_owned(),
+                        };
+                        self.login_msg = label;
+                        self.set_status("Signed in", false);
+                        self.load_source(Source::Home, true);
+                        self.switch_source(Source::Home);
+                    } else {
+                        self.login_err = true;
+                        self.login_msg = "Cookie saved, but YouTube rejected it. Copy Cookie again.".to_owned();
+                    }
                 }
             }
         }
@@ -1350,12 +1558,40 @@ fn draw_sidebar(f: &mut ratatui::Frame, area: Rect, app: &mut App) {
             AuthStatus::SignedIn {
                 is_premium: false, ..
             } => (MINT_2, "Signed in"),
-            AuthStatus::Expired { .. } => (WARN, "Auth expired"),
+            AuthStatus::Expired { .. } => (WARN, "Expired"),
             AuthStatus::Guest => (FG_DIM, "Guest"),
         };
+        let row_y = area.y + lines.len() as u16;
+        app.last_auth_row = Rect {
+            x: area.x,
+            y: row_y,
+            width: area.width,
+            height: 1,
+        };
+        let row_bg = if app.auth_hovered { SEL_BG } else { SIDEBAR_BG };
+        let key_col = if app.auth_hovered || matches!(app.auth_status, AuthStatus::Guest | AuthStatus::Expired { .. }) {
+            MINT_2
+        } else {
+            FG_SOFT
+        };
+        let left_len = 4 + auth_txt.width();
+        let gap = iw.saturating_sub(left_len + 4);
         lines.push(Line::from(vec![
-            Span::styled("  ● ", Style::default().fg(auth_col).bg(SIDEBAR_BG)),
-            Span::styled(auth_txt, Style::default().fg(FG_DIM).bg(SIDEBAR_BG)),
+            Span::styled("  ● ", Style::default().fg(auth_col).bg(row_bg)),
+            Span::styled(
+                auth_txt,
+                Style::default()
+                    .fg(if app.auth_hovered { FG } else { FG_SOFT })
+                    .bg(row_bg),
+            ),
+            Span::styled(" ".repeat(gap), Style::default().bg(row_bg)),
+            Span::styled(
+                "⚷  ",
+                Style::default()
+                    .fg(key_col)
+                    .bg(row_bg)
+                    .add_modifier(Modifier::BOLD),
+            ),
         ]));
     }
 
@@ -1458,15 +1694,18 @@ fn draw_right_panel(f: &mut ratatui::Frame, area: Rect, app: &mut App, snap: &Pl
     );
 
     // Tab divider header
+    let div_w = iw.saturating_sub(4) as usize;
     let (tab_left, hint_right) = match app.right_tab {
-        RightTab::Lyrics => (
-            if app.lyrics_synced { "Lyrics · SYNC" } else { "Lyrics" },
-            "[u] next  [y] hide",
-        ),
+        RightTab::Lyrics => {
+            if app.lyrics_synced {
+                ("Lyrics · SYNC", if div_w >= 34 { "[u] next  [y] hide" } else { "[u] [y]" })
+            } else {
+                ("Lyrics", "[u] next  [y] hide")
+            }
+        }
         RightTab::UpNext => ("Up Next", "[u] lyrics  [y] hide"),
     };
-    let div_w = iw.saturating_sub(4) as usize;
-    let gap = div_w.saturating_sub(tab_left.len() + hint_right.len());
+    let gap = div_w.saturating_sub(tab_left.len() + hint_right.len()).max(1);
     let tab_hdr = Paragraph::new(vec![
         Line::from(vec![
             Span::raw("  "),
@@ -1932,9 +2171,62 @@ fn draw_player_dock(
     f.render_widget(dock, area);
 }
 
+fn read_clipboard() -> Result<String, String> {
+    #[cfg(windows)]
+    {
+        let out = std::process::Command::new("powershell")
+            .args(["-NoProfile", "-Command", "Get-Clipboard -Raw"])
+            .output()
+            .map_err(|e| format!("Clipboard read failed: {e}"))?;
+        if !out.status.success() {
+            return Err("Could not read Windows clipboard.".to_owned());
+        }
+        let s = String::from_utf8_lossy(&out.stdout).trim().to_owned();
+        if s.is_empty() {
+            return Err("Clipboard is empty. Copy the Cookie header first.".to_owned());
+        }
+        Ok(s)
+    }
+    #[cfg(not(windows))]
+    {
+        for (bin, args) in [
+            ("wl-paste", &["--no-newline"][..]),
+            ("xclip", &["-o", "-selection", "clipboard"][..]),
+            ("xsel", &["-ob"][..]),
+        ] {
+            if let Ok(out) = std::process::Command::new(bin).args(args).output() {
+                if out.status.success() {
+                    let s = String::from_utf8_lossy(&out.stdout).trim().to_owned();
+                    if !s.is_empty() {
+                        return Ok(s);
+                    }
+                }
+            }
+        }
+        Err("Clipboard empty or missing wl-paste/xclip. Copy Cookie header first.".to_owned())
+    }
+}
+
+fn clear_clipboard() {
+    #[cfg(windows)]
+    {
+        let _ = std::process::Command::new("powershell")
+            .args(["-NoProfile", "-Command", "Set-Clipboard -Value ''"])
+            .output();
+    }
+    #[cfg(not(windows))]
+    {
+        let _ = std::process::Command::new("wl-copy").arg("--clear").status();
+        let _ = std::process::Command::new("xclip")
+            .args(["-i", "-selection", "clipboard"])
+            .stdin(std::process::Stdio::null())
+            .status();
+    }
+}
+
 fn draw_help(f: &mut ratatui::Frame, area: Rect) {
     let pw = 62.min(area.width);
-    let ph = 15.min(area.height);
+    let ph = 16.min(area.height);
     let popup = Rect {
         x: area.width.saturating_sub(pw) / 2,
         y: area.height.saturating_sub(ph) / 2,
@@ -1961,6 +2253,7 @@ fn draw_help(f: &mut ratatui::Frame, area: Rect) {
         row("S / /", "Search / Filter", "a / e / C", "Queue ops"),
         row("y / u", "Lyrics / Up Next", "d", "Save offline"),
         row("[ / ]", "Scroll lyrics", "L", "Refresh view"),
+        row("K / ⚷", "Sign in / Account", "q", "Quit"),
         Line::from(""),
         Line::from(Span::styled("  Press any key to close", Style::default().fg(FG_DIM))),
     ])
@@ -1973,6 +2266,206 @@ fn draw_help(f: &mut ratatui::Frame, area: Rect) {
             .title(Span::styled(" Keyboard Shortcuts ", Style::default().fg(FG).add_modifier(Modifier::BOLD))),
     );
     f.render_widget(help, popup);
+}
+
+fn draw_login_modal(f: &mut ratatui::Frame, area: Rect, app: &mut App) {
+    let pw = 76.min(area.width.saturating_sub(2));
+    let ph = 19.min(area.height.saturating_sub(2));
+    let popup = Rect {
+        x: area.width.saturating_sub(pw) / 2,
+        y: area.height.saturating_sub(ph) / 2,
+        width: pw,
+        height: ph,
+    };
+    f.render_widget(Clear, popup);
+
+    let inner_w = pw.saturating_sub(4) as usize;
+    let signed_in = app.cookie.is_some();
+    let (badge_col, badge_txt) = match &app.auth_status {
+        AuthStatus::SignedIn {
+            account_name,
+            is_premium: true,
+        } => (
+            MINT_3,
+            format!(
+                "● Signed in as {} · YouTube Premium",
+                account_name.as_deref().unwrap_or("Account")
+            ),
+        ),
+        AuthStatus::SignedIn { account_name, .. } => (
+            MINT_2,
+            format!(
+                "● Signed in as {}",
+                account_name.as_deref().unwrap_or("Account")
+            ),
+        ),
+        AuthStatus::Expired { .. } => (WARN, "● Session expired — sign in again".to_owned()),
+        AuthStatus::Guest => (FG_SOFT, "● Guest mode — sign in for Home, Playlists & Premium".to_owned()),
+    };
+
+    let msg_col = if app.login_err {
+        ERR
+    } else if app.login_busy {
+        MINT_2
+    } else {
+        MINT_3
+    };
+    let msg_prefix = if app.login_busy {
+        format!("{} ", SPINNER[app.tick % SPINNER.len()])
+    } else {
+        String::new()
+    };
+
+    let btn_open = " [1] ↗ Browser ";
+    let btn_paste = " [2] Paste & Sign In ";
+    let btn_refresh = " [r] Refresh ";
+    let btn_out = " [x] Out ";
+    let btn_close = " [Esc] Close ";
+
+    let lines = vec![
+        Line::from(""),
+        Line::from(Span::styled(
+            format!("  {}", truncate_w(&badge_txt, inner_w)),
+            Style::default().fg(badge_col).add_modifier(Modifier::BOLD),
+        )),
+        Line::from(Span::styled(
+            format!("  {}", "─".repeat(inner_w.saturating_sub(2))),
+            Style::default().fg(LINE_COL),
+        )),
+        Line::from(vec![
+            Span::styled("  STEP 1  ", Style::default().fg(MINT_2).add_modifier(Modifier::BOLD)),
+            Span::styled("Click ", Style::default().fg(FG_SOFT)),
+            Span::styled("[1] ↗ Browser", Style::default().fg(FG).add_modifier(Modifier::BOLD)),
+            Span::styled(" & sign in to music.youtube.com", Style::default().fg(FG_SOFT)),
+        ]),
+        Line::from(""),
+        Line::from(vec![
+            Span::styled("  STEP 2  ", Style::default().fg(MINT_2).add_modifier(Modifier::BOLD)),
+            Span::styled("In that browser window, copy your Cookie header:", Style::default().fg(FG)),
+        ]),
+        Line::from(vec![
+            Span::styled("          1. Press ", Style::default().fg(FG_SOFT)),
+            Span::styled("F12", Style::default().fg(MINT_3).add_modifier(Modifier::BOLD)),
+            Span::styled(" → click ", Style::default().fg(FG_SOFT)),
+            Span::styled("Network", Style::default().fg(MINT_3).add_modifier(Modifier::BOLD)),
+            Span::styled(" → press ", Style::default().fg(FG_SOFT)),
+            Span::styled("F5", Style::default().fg(MINT_3).add_modifier(Modifier::BOLD)),
+            Span::styled(" to reload", Style::default().fg(FG_SOFT)),
+        ]),
+        Line::from(vec![
+            Span::styled("          2. Click any ", Style::default().fg(FG_SOFT)),
+            Span::styled("music.youtube.com", Style::default().fg(FG).add_modifier(Modifier::BOLD)),
+            Span::styled(" request → ", Style::default().fg(FG_SOFT)),
+            Span::styled("Headers", Style::default().fg(MINT_3).add_modifier(Modifier::BOLD)),
+        ]),
+        Line::from(vec![
+            Span::styled("          3. Right-click ", Style::default().fg(FG_SOFT)),
+            Span::styled("Cookie", Style::default().fg(MINT_3).add_modifier(Modifier::BOLD)),
+            Span::styled(" (under Request Headers) → ", Style::default().fg(FG_SOFT)),
+            Span::styled("Copy Value", Style::default().fg(FG).add_modifier(Modifier::BOLD)),
+        ]),
+        Line::from(Span::styled(
+            "          4. Close the private window WITHOUT signing out",
+            Style::default().fg(FG_DIM),
+        )),
+        Line::from(""),
+        Line::from(vec![
+            Span::styled("  STEP 3  ", Style::default().fg(MINT_2).add_modifier(Modifier::BOLD)),
+            Span::styled("Click ", Style::default().fg(FG_SOFT)),
+            Span::styled("Paste & Sign In", Style::default().fg(FG).add_modifier(Modifier::BOLD)),
+            Span::styled(" (clipboard is cleared right after save)", Style::default().fg(FG_DIM)),
+        ]),
+        Line::from(""),
+        Line::from(Span::styled(
+            format!("  {}", truncate_w(&format!("{msg_prefix}{}", app.login_msg), inner_w)),
+            Style::default().fg(msg_col),
+        )),
+        Line::from(""),
+        Line::from(vec![
+            Span::raw("  "),
+            Span::styled(
+                btn_open,
+                Style::default()
+                    .fg(BG)
+                    .bg(MINT_2)
+                    .add_modifier(Modifier::BOLD),
+            ),
+            Span::raw("  "),
+            Span::styled(
+                btn_paste,
+                Style::default()
+                    .fg(FG)
+                    .bg(SEL_BG)
+                    .add_modifier(Modifier::BOLD),
+            ),
+            Span::raw("  "),
+            Span::styled(
+                if signed_in { btn_refresh } else { "" },
+                Style::default().fg(FG_SOFT).bg(DOCK_BG),
+            ),
+            Span::raw(if signed_in { "  " } else { "" }),
+            Span::styled(
+                if signed_in { btn_out } else { "" },
+                Style::default().fg(ERR).bg(DOCK_BG),
+            ),
+            Span::raw("  "),
+            Span::styled(btn_close, Style::default().fg(FG_DIM).bg(SIDEBAR_BG)),
+        ]),
+    ];
+
+    let btn_row_y = popup.y + 1 + 15;
+    let mut bx = popup.x + 1 + 2;
+    app.last_login_btns[0] = Rect {
+        x: bx,
+        y: btn_row_y,
+        width: btn_open.width() as u16,
+        height: 1,
+    };
+    bx += btn_open.width() as u16 + 2;
+    app.last_login_btns[1] = Rect {
+        x: bx,
+        y: btn_row_y,
+        width: btn_paste.width() as u16,
+        height: 1,
+    };
+    bx += btn_paste.width() as u16 + 2;
+    if signed_in {
+        app.last_login_btns[2] = Rect {
+            x: bx,
+            y: btn_row_y,
+            width: btn_refresh.width() as u16,
+            height: 1,
+        };
+        bx += btn_refresh.width() as u16 + 2;
+        app.last_login_btns[3] = Rect {
+            x: bx,
+            y: btn_row_y,
+            width: btn_out.width() as u16,
+            height: 1,
+        };
+        bx += btn_out.width() as u16 + 2;
+    } else {
+        app.last_login_btns[2] = Rect::default();
+        app.last_login_btns[3] = Rect::default();
+    }
+    app.last_login_close = Rect {
+        x: bx,
+        y: btn_row_y,
+        width: btn_close.width() as u16,
+        height: 1,
+    };
+
+    let card = Paragraph::new(lines).style(Style::default().bg(SIDEBAR_BG)).block(
+        Block::default()
+            .borders(Borders::ALL)
+            .border_type(BorderType::Rounded)
+            .border_style(Style::default().fg(MINT_2))
+            .title(Span::styled(
+                " ⚷ Sign In to YouTube Music (Zero WebView) ",
+                Style::default().fg(FG).add_modifier(Modifier::BOLD),
+            )),
+    );
+    f.render_widget(card, popup);
 }
 
 pub fn run() -> io::Result<()> {
@@ -2039,10 +2532,13 @@ pub fn run() -> io::Result<()> {
                     if app.show_help {
                         draw_help(f, area);
                     }
+                    if app.show_login {
+                        draw_login_modal(f, area, &mut app);
+                    }
                 })?;
 
-                // Emit full-color Sixel album art / exact MinTube logo only when changed (zero flicker).
-                if drew_right && !app.show_help && term_area.width > 0 && term_area.height > 0 {
+                // Emit full-color album art / exact MinTube logo (Kitty lossless RGBA or Sixel).
+                if drew_right && !app.show_help && !app.show_login && term_area.width > 0 && term_area.height > 0 {
                     let art = app.last_art_area;
                     let max_cells_w = art.width.saturating_sub(4) as u32;
                     let max_cells_h = art.height as u32;
@@ -2058,16 +2554,22 @@ pub fn run() -> io::Result<()> {
                         .unwrap_or_else(|| "__logo__".to_owned());
                     let full_key = (cur_key.clone(), art, side_px);
                     if app.last_sixel_key.as_ref() != Some(&full_key) {
-                        let sixel_data = if cur_key == "__logo__" {
+                        let art_data = if cur_key == "__logo__" {
                             if app.logo_sixel.as_ref().map(|(s, _)| *s) != Some(side_px) {
-                                app.logo_sixel = decode_to_square_rgba(LOGO_BYTES, side_px)
-                                    .map(|im| (side_px, encode_sixel(&im, BG_RGB)));
+                                app.logo_sixel = decode_to_square_rgba(LOGO_BYTES, side_px).map(|im| {
+                                    let enc = if app.kitty_gfx {
+                                        EncodedArt::Kitty(im)
+                                    } else {
+                                        EncodedArt::Sixel(encode_sixel(&im, BG_RGB))
+                                    };
+                                    (side_px, enc)
+                                });
                             }
                             app.logo_sixel.as_ref().map(|(_, d)| d.clone())
                         } else {
                             app.cover_sixel.as_ref().map(|(_, _, d)| d.clone())
                         };
-                        if let Some(sixel_data) = sixel_data {
+                        if let Some(art_data) = art_data {
                             let col = art.x + art.width.saturating_sub(art_cols) / 2 + 1;
                             let row = art.y + art.height.saturating_sub(art_rows_used) / 2 + 1;
                             let out = terminal.backend_mut();
@@ -2075,17 +2577,27 @@ pub fn run() -> io::Result<()> {
                             for dy in 0..art.height {
                                 let _ = write!(out, "\x1b[{};{}H\x1b[48;2;19;17;21m{blank}", art.y + dy + 1, art.x + 1);
                             }
-                            let _ = write!(out, "\x1b7\x1b[{row};{col}H{sixel_data}\x1b8");
+                            let payload = match art_data {
+                                EncodedArt::Sixel(s) => s,
+                                EncodedArt::Kitty(img) => encode_kitty(&img, 1, art_cols, art_rows_used),
+                            };
+                            let _ = write!(out, "\x1b7\x1b[{row};{col}H{payload}\x1b8");
                             let _ = out.flush();
                         }
                         app.last_sixel_key = Some(full_key);
                     }
                 } else if app.last_sixel_key.take().is_some() {
-                    let _ = terminal.clear();
+                    if app.kitty_gfx {
+                        let out = terminal.backend_mut();
+                        let _ = write!(out, "{}", kitty_delete_all());
+                        let _ = out.flush();
+                    } else {
+                        let _ = terminal.clear();
+                    }
                 }
 
-                // Blit 20x20 Sixel album miniatures (2x1 cells each) beside visible picker rows.
-                if app.last_show_minis && !app.show_help && !visible.is_empty() && app.last_list_area.height > 0 {
+                // Blit album miniatures (2x1 cells each) beside visible picker rows.
+                if app.last_show_minis && !app.show_help && !app.show_login && !visible.is_empty() && app.last_list_area.height > 0 {
                     let la = app.last_list_area;
                     let mini_col = la.x + 2;
                     let offset = app.list_state.offset();
@@ -2097,6 +2609,9 @@ pub fn run() -> io::Result<()> {
                         let Some(item) = visible.get(idx) else {
                             if let Some((old_col, _, _, _)) = app.last_mini_rows.remove(&row_y) {
                                 use std::fmt::Write as _;
+                                if app.kitty_gfx {
+                                    let _ = write!(buf_out, "{}", kitty_delete_id(100 + row_y as u32));
+                                }
                                 let _ = write!(buf_out, "\x1b[{row_y};{old_col}H\x1b[48;2;19;17;21m  ");
                             }
                             continue;
@@ -2116,12 +2631,19 @@ pub fn run() -> io::Result<()> {
                                 .unwrap_or(false);
                             if !key_same {
                                 use std::fmt::Write as _;
-                                let _ = write!(buf_out, "\x1b[{row_y};{mini_col}H{mini}");
+                                let payload = match mini {
+                                    EncodedArt::Sixel(s) => s.clone(),
+                                    EncodedArt::Kitty(img) => encode_kitty(img, 100 + row_y as u32, 2, 1),
+                                };
+                                let _ = write!(buf_out, "\x1b[{row_y};{mini_col}H{payload}");
                                 app.last_mini_rows.insert(row_y, (mini_col, id.clone(), is_sel, is_cur));
                             }
                         } else {
                             if let Some((old_col, _, _, _)) = app.last_mini_rows.remove(&row_y) {
                                 use std::fmt::Write as _;
+                                if app.kitty_gfx {
+                                    let _ = write!(buf_out, "{}", kitty_delete_id(100 + row_y as u32));
+                                }
                                 let _ = write!(buf_out, "\x1b[{row_y};{old_col}H\x1b[48;2;19;17;21m  ");
                             }
                             if (thumb.is_some() || id.len() == 11) && app.mini_requested.insert(id.clone()) {
@@ -2138,6 +2660,9 @@ pub fn run() -> io::Result<()> {
                     for r in stale {
                         if let Some((old_col, _, _, _)) = app.last_mini_rows.remove(&r) {
                             use std::fmt::Write as _;
+                            if app.kitty_gfx {
+                                let _ = write!(buf_out, "{}", kitty_delete_id(100 + r as u32));
+                            }
                             let _ = write!(buf_out, "\x1b[{r};{old_col}H\x1b[48;2;19;17;21m  ");
                         }
                     }
@@ -2147,6 +2672,15 @@ pub fn run() -> io::Result<()> {
                         let _ = out.flush();
                     }
                 } else if !app.last_mini_rows.is_empty() {
+                    if app.kitty_gfx {
+                        let mut del = String::new();
+                        for r in app.last_mini_rows.keys().copied() {
+                            del.push_str(&kitty_delete_id(100 + r as u32));
+                        }
+                        let out = terminal.backend_mut();
+                        let _ = write!(out, "{del}");
+                        let _ = out.flush();
+                    }
                     app.last_mini_rows.clear();
                 }
             }
@@ -2159,6 +2693,30 @@ pub fn run() -> io::Result<()> {
                     Event::Key(key) if key.kind == KeyEventKind::Press => {
                         if app.show_help {
                             app.show_help = false;
+                            continue;
+                        }
+                        if app.show_login {
+                            match key.code {
+                                KeyCode::Esc | KeyCode::Char('q') | KeyCode::Char('K') => {
+                                    app.show_login = false;
+                                    app.last_sixel_key = None;
+                                    app.last_mini_rows.clear();
+                                }
+                                KeyCode::Char('1') | KeyCode::Char('o') => app.spawn_open_browser(),
+                                KeyCode::Char('2') | KeyCode::Char('p') | KeyCode::Enter => {
+                                    app.login_from_clipboard();
+                                }
+                                KeyCode::Char('r') if app.cookie.is_some() => {
+                                    app.login_busy = true;
+                                    app.login_err = false;
+                                    app.login_msg = "Refreshing session cookies…".to_owned();
+                                    app.spawn_auth_refresh(true);
+                                }
+                                KeyCode::Char('x') if app.cookie.is_some() => {
+                                    app.sign_out_in_app();
+                                }
+                                _ => {}
+                            }
                             continue;
                         }
                         if app.input_mode != InputMode::None {
@@ -2283,6 +2841,7 @@ pub fn run() -> io::Result<()> {
                             }
                             KeyCode::Char('L') => app.load_source(app.source, true),
                             KeyCode::Char('d') => app.download_selected(),
+                            KeyCode::Char('K') => app.open_login_modal(),
                             _ => {}
                         }
                     }
@@ -2293,7 +2852,9 @@ pub fn run() -> io::Result<()> {
                     Event::Mouse(me) => {
                         let va = app.last_volume_area;
                         let lya = app.last_lyrics_area;
+                        let ar = app.last_auth_row;
                         let over_vol = me.row == va.y && me.column >= va.x && me.column < va.x + va.width;
+                        let over_auth = me.row == ar.y && me.column >= ar.x && me.column < ar.x + ar.width;
                         let over_lyrics = app.show_right
                             && app.right_tab == RightTab::Lyrics
                             && app.last_wrapped_lyrics_len > 0
@@ -2302,6 +2863,35 @@ pub fn run() -> io::Result<()> {
                             && me.row >= lya.y
                             && me.row < lya.y + lya.height;
                         app.volume_hovered = over_vol;
+                        app.auth_hovered = over_auth;
+                        if app.show_login {
+                            if let MouseEventKind::Down(MouseButton::Left) = me.kind {
+                                let hit = |r: Rect| {
+                                    r.width > 0
+                                        && me.column >= r.x
+                                        && me.column < r.x + r.width
+                                        && me.row >= r.y
+                                        && me.row < r.y + r.height
+                                };
+                                if hit(app.last_login_btns[0]) {
+                                    app.spawn_open_browser();
+                                } else if hit(app.last_login_btns[1]) {
+                                    app.login_from_clipboard();
+                                } else if hit(app.last_login_btns[2]) && app.cookie.is_some() {
+                                    app.login_busy = true;
+                                    app.login_err = false;
+                                    app.login_msg = "Refreshing session cookies…".to_owned();
+                                    app.spawn_auth_refresh(true);
+                                } else if hit(app.last_login_btns[3]) && app.cookie.is_some() {
+                                    app.sign_out_in_app();
+                                } else if hit(app.last_login_close) {
+                                    app.show_login = false;
+                                    app.last_sixel_key = None;
+                                    app.last_mini_rows.clear();
+                                }
+                            }
+                            continue;
+                        }
                         match me.kind {
                         MouseEventKind::Moved => {}
                         MouseEventKind::ScrollDown => {
@@ -2366,6 +2956,8 @@ pub fn run() -> io::Result<()> {
                                     let target = (ratio * snap.duration_secs as f64) as i64;
                                     app.audio.seek_relative(target - snap.position_secs as i64);
                                 }
+                            } else if over_auth {
+                                app.open_login_modal();
                             } else if let Some(&(_, src)) = app
                                 .last_sidebar_rows
                                 .iter()
