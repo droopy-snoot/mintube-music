@@ -73,8 +73,28 @@ if [[ -f "${SRC_ICON}" && ! -L "${SRC_ICON}" ]]; then
 fi
 
 if [[ -f "${SRC_DESKTOP}" && ! -L "${SRC_DESKTOP}" ]]; then
-  install -m 644 "${SRC_DESKTOP}" "${APP_DIR}/mintube-music.desktop"
+  EXEC_BIN="${BIN_DIR}/mintube-music"
+  if [[ "${EXEC_BIN}" == *[[:space:]\"\'\\]* ]]; then
+    ESCAPED_BIN="${EXEC_BIN//\\/\\\\}"
+    ESCAPED_BIN="${ESCAPED_BIN//\"/\\\"}"
+    ESCAPED_BIN="${ESCAPED_BIN//\$/\\\$}"
+    ESCAPED_BIN="${ESCAPED_BIN//\`/\\\`}"
+    EXEC_LINE="Exec=\"${ESCAPED_BIN}\""
+  else
+    EXEC_LINE="Exec=${EXEC_BIN}"
+  fi
+  TMP_DESKTOP="$(mktemp "${APP_DIR}/.mintube-music.desktop.XXXXXX")"
+  trap 'rm -f "${TMP_DESKTOP:-}"' EXIT
+  EXEC_LINE="${EXEC_LINE}" awk '{ if ($0 == "Exec=mintube-music") print ENVIRON["EXEC_LINE"]; else print }' "${SRC_DESKTOP}" > "${TMP_DESKTOP}"
+  chmod 644 "${TMP_DESKTOP}"
+  mv -f "${TMP_DESKTOP}" "${APP_DIR}/mintube-music.desktop"
+  trap - EXIT
   command -v update-desktop-database >/dev/null 2>&1 && update-desktop-database "${APP_DIR}" >/dev/null 2>&1 || true
+  if command -v kbuildsycoca6 >/dev/null 2>&1; then
+    kbuildsycoca6 >/dev/null 2>&1 || true
+  elif command -v kbuildsycoca5 >/dev/null 2>&1; then
+    kbuildsycoca5 >/dev/null 2>&1 || true
+  fi
 fi
 
 echo "Installed MinTube Music to ${BIN_DIR}/mintube-music"
