@@ -5,7 +5,7 @@ use std::collections::HashMap;
 use std::sync::Mutex;
 use std::thread;
 
-use crate::auth::{self, AuthStatus};
+use crate::auth::{self, AuthStatus, Profile};
 use crate::fetch::{self, lock};
 use crate::innertube::{self, ListRow, LyricsData, Track, CLIENTS};
 use crate::jni::{Env, Global, Obj};
@@ -16,6 +16,9 @@ use crate::{art, cancel, context, later, post, runnable, text, toast, Ev, Timer}
 const VISIBLE: i32 = 0;
 const GONE: i32 = 8;
 const ROW_PX: u32 = 160;
+/// Suggestions follow each short pause in typing; the heavier full search waits for a real stop.
+const SUGGEST_MS: i64 = 120;
+const SETTLE_MS: i64 = 700;
 const LYRIC_LEAD_MS: i64 = 250;
 const LOGIN_URL: &str = "https://accounts.google.com/ServiceLogin?ltmpl=music&service=youtube&continue=https%3A%2F%2Fmusic.youtube.com%2F";
 
@@ -73,6 +76,8 @@ mod menu {
     pub const UNSAVE: i32 = 4;
     pub const REMOVE: i32 = 5;
     pub const SIGN_OUT: i32 = 6;
+    /// Profiles are numbered from here.
+    pub const PROFILE: i32 = 100;
 }
 
 /// What the list adapters show. Kept apart from [`Ui`] because the system calls adapters back in
@@ -123,7 +128,7 @@ pub fn row_view(env: Env, list: i32, pos: usize, old: Obj, parent: Obj) -> Obj {
         Some(Cell::Row { id: song, title, sub, time, art: url }) => {
             let t = find(env, view, id::ROW_TITLE);
             set_text(env, t, title);
-            let on = *song == lists.playing;
+            let on = !song.is_empty() && *song == lists.playing;
             set_color(env, t, if on { color::ACCENT } else { color::TEXT });
             let s = find(env, view, id::ROW_SUB);
             set_text(env, s, sub);
@@ -228,6 +233,13 @@ pub struct Ui {
     web: Option<Global>,
     target: Option<(Track, usize)>,
     retry: bool,
+    /// Text the current results belong to (or are being fetched for).
+    query: String,
+    search: u64,
+    /// Newest suggestions on screen, and whether the full results for `query` have arrived.
+    suggested: u64,
+    complete: bool,
+    profiles: Vec<Profile>,
 }
 
 impl Ui {
@@ -249,6 +261,11 @@ impl Ui {
             web: None,
             target: None,
             retry: false,
+            query: String::new(),
+            search: 0,
+            suggested: 0,
+            complete: false,
+            profiles: Vec::new(),
         }
     }
 
@@ -287,6 +304,8 @@ impl Ui {
                 art::trim();
             }
             Ev::Timer(Timer::Tick) => self.tick(env, p),
+            Ev::Timer(Timer::Suggest) => self.fetch_search(true),
+            Ev::Timer(Timer::Settle) => self.fetch_search(false),
             Ev::Timer(_) => {
                 if !self.now_open {
                     show(env, self.view(env, id::NOW), false);
@@ -306,13 +325,15 @@ impl Ui {
             Ev::LongItem(list, pos, view) => self.row_menu(env, list, pos, view, p),
             Ev::Menu(item) => self.menu(env, item, p),
             Ev::Search(q) => {
-                let q = q.trim().to_owned();
                 self.hide_keyboard(env);
-                if !q.is_empty() {
-                    self.stack.clear();
-                    self.open(env, Page::Search(q), false);
+                self.typed(env, &q);
+                if !self.complete && matches!(self.page, Some(Page::Search(_))) {
+                    self.fetch_search(false);
                 }
             }
+            Ev::Typed(q) => self.typed(env, &q),
+            Ev::Found(search, quick, result) => self.found(env, search, quick, result),
+            Ev::Profiles(result) => self.profiles_arrived(env, result),
             Ev::SeekDrag(ms) => {
                 self.dragging = true;
                 set_text(env, self.view(env, id::TIME_NOW), &clock(ms as i64));
@@ -398,6 +419,12 @@ impl Ui {
         );
         call!(
             env,
+            self.view(env, id::SEARCH),
+            "android/widget/TextView.addTextChangedListener(Landroid/text/TextWatcher;)V",
+            on
+        );
+        call!(
+            env,
             self.view(env, id::SEEK),
             "android/widget/SeekBar.setOnSeekBarChangeListener(Landroid/widget/SeekBar$OnSeekBarChangeListener;)V",
             on
@@ -412,9 +439,134 @@ impl Ui {
         self.render_panel(env, p);
     }
 
+    // ---- Search as you type ----
+
+    fn typed(&mut self, env: Env, text: &str) {
+        let q = text.split_whitespace().collect::<Vec<_>>().join(" ");
+        let searching = matches!(self.stack.first().map(|s| &s.0).or(self.page.as_ref()), Some(Page::Search(_)));
+        if q.chars().count() < 2 {
+            self.leave_search();
+            if searching && q.is_empty() {
+                self.stack.clear();
+                self.open(env, Page::Tab(Tab::Home), false);
+            }
+            return;
+        }
+        if q != self.query {
+            self.start_search(env, q);
+            later(Timer::Suggest, SUGGEST_MS);
+            later(Timer::Settle, SETTLE_MS);
+        }
+    }
+
+    /// Forget the query and ignore whatever is still on its way.
+    fn leave_search(&mut self) {
+        cancel(Timer::Suggest);
+        cancel(Timer::Settle);
+        self.query.clear();
+        self.search += 1;
+        self.suggested = self.search;
+        self.complete = false;
+    }
+
+    /// Switch to results for `q`, keeping the previous ones on screen until better ones arrive.
+    fn start_search(&mut self, env: Env, q: String) {
+        self.load += 1;
+        self.search += 1;
+        self.complete = false;
+        self.retry = false;
+        self.query = q.clone();
+        let refining = self.stack.is_empty() && matches!(self.page, Some(Page::Search(_)));
+        self.stack.clear();
+        self.page = Some(Page::Search(q));
+        if !refining {
+            self.rows.clear();
+            self.render_rows(env);
+        }
+        if self.rows.is_empty() {
+            self.status(env, string::LOADING);
+        }
+    }
+
+    fn fetch_search(&mut self, quick: bool) {
+        if self.query.is_empty() {
+            return;
+        }
+        if !quick {
+            cancel(Timer::Suggest);
+            cancel(Timer::Settle);
+        }
+        let (q, search) = (self.query.clone(), self.search);
+        thread::spawn(move || {
+            let agent = innertube::make_agent();
+            let cookie = innertube::load_cookie_header();
+            let cookie = cookie.as_deref();
+            let visitor = fetch::visitor(cookie);
+            let visitor = visitor.as_deref();
+            let result = if quick {
+                innertube::search_suggestions(&agent, &q, visitor, cookie)
+            } else {
+                innertube::search_songs(&agent, &q, visitor, cookie, 40)
+            };
+            post(Ev::Found(search, quick, result));
+        });
+    }
+
+    fn found(&mut self, env: Env, search: u64, quick: bool, result: Result<Vec<ListRow>, String>) {
+        let current = search == self.search;
+        match result {
+            // Suggestions for a slightly older query still beat an outdated list, but never go
+            // backwards and never disturb complete results.
+            Ok(rows) if quick => {
+                if self.complete || search <= self.suggested || rows.is_empty() || self.query.is_empty() {
+                    return;
+                }
+                if !self.stack.is_empty() {
+                    return; // A result was opened meanwhile.
+                }
+                self.suggested = search;
+                self.rows = rows;
+                self.render_rows(env);
+                call!(env, self.view(env, id::LIST), "android/widget/ListView.setSelection(I)V", 0);
+            }
+            Ok(songs) if current && self.stack.is_empty() => {
+                self.complete = true;
+                // Add below the suggestions already shown, so nothing moves under a finger.
+                let keep = self.suggested == search;
+                if !keep {
+                    self.rows.clear();
+                }
+                for s in songs {
+                    let ListRow::Track(t) = &s else { continue };
+                    if !self.rows.iter().any(|r| matches!(r, ListRow::Track(x) if x.id == t.id)) {
+                        self.rows.push(s);
+                    }
+                }
+                self.render_rows(env);
+                if !keep {
+                    call!(env, self.view(env, id::LIST), "android/widget/ListView.setSelection(I)V", 0);
+                }
+            }
+            Err(e) => {
+                crate::jni::log(&format!("search: {e}"));
+                if current && !quick && self.stack.is_empty() && self.suggested != search {
+                    self.rows.clear();
+                    self.render_rows(env);
+                    self.retry = true;
+                    self.status(env, string::LOAD_FAILED);
+                }
+            }
+            _ => {}
+        }
+    }
+
     // ---- Browsing ----
 
     fn open(&mut self, env: Env, page: Page, refresh: bool) {
+        if let Page::Search(q) = page {
+            self.start_search(env, q);
+            return self.fetch_search(false);
+        }
         self.load += 1;
         self.retry = false;
         self.rows.clear();
@@ -434,7 +586,7 @@ impl Ui {
                 self.rows = fetch::offline_tracks().into_iter().map(ListRow::Track).collect();
                 return self.render_rows(env);
             }
-            Page::Tab(Tab::Home) | Page::Search(_) | Page::Collection(_) => {}
+            Page::Tab(Tab::Home) | Page::Collection(_) | Page::Search(_) => {}
             Page::Tab(_) if !signed_in => return self.status(env, string::SIGN_IN_HINT),
             Page::Tab(_) => {}
         }
@@ -445,7 +597,7 @@ impl Ui {
             let visitor = fetch::visitor(cookie);
             let visitor = visitor.as_deref();
             let result = match page {
-                Page::Search(q) => innertube::search_songs(&agent, &q, visitor, cookie, 40),
+                Page::Search(_) => return, // Handled by `fetch_search`.
                 Page::Collection(id) => innertube::fetch_browse_rows(&agent, &id, visitor, cookie, false, 200),
                 Page::Tab(t) => {
                     let (id, collections) = t.browse().unwrap();
@@ -520,6 +672,9 @@ impl Ui {
     fn open_row(&mut self, env: Env, pos: usize, p: &mut Player) {
         match self.rows.get(pos).cloned() {
             Some(ListRow::Collection(c)) => {
+                self.hide_keyboard(env);
+                cancel(Timer::Suggest);
+                cancel(Timer::Settle);
                 let list = self.view(env, id::LIST);
                 let at = call!(env, list, "android/widget/AdapterView.getFirstVisiblePosition()I").int();
                 let rows = std::mem::take(&mut self.rows);
@@ -527,6 +682,7 @@ impl Ui {
                 self.open(env, Page::Collection(c.browse_id), false);
             }
             Some(ListRow::Track(t)) => {
+                self.hide_keyboard(env);
                 // One song from search or home starts a radio; lists play in order.
                 if matches!(self.page, Some(Page::Search(_) | Page::Tab(Tab::Home))) {
                     let seed = t.id.clone();
@@ -569,6 +725,7 @@ impl Ui {
             self.render_rows(env);
             call!(env, self.view(env, id::LIST), "android/widget/ListView.setSelection(I)V", at);
         } else if matches!(self.page, Some(Page::Search(_))) {
+            self.leave_search();
             set_text(env, self.view(env, id::SEARCH), "");
             self.open(env, Page::Tab(Tab::Home), false);
         } else if let Some(act) = &self.act {
@@ -581,6 +738,9 @@ impl Ui {
             let again = self.stack.is_empty() && self.page == Some(Page::Tab(*tab));
             self.stack.clear();
             self.hide_keyboard(env);
+            self.leave_search();
+            self.page = Some(Page::Tab(*tab)); // Before clearing the box, which reports back.
+            set_text(env, self.view(env, id::SEARCH), "");
             return self.open(env, Page::Tab(*tab), again);
         }
         match view {
@@ -594,10 +754,11 @@ impl Ui {
                 }
             }
             id::ACCOUNT if innertube::load_cookie_header().is_none() => self.open_web(env),
-            id::ACCOUNT => {
-                let anchor = self.view(env, id::ACCOUNT);
-                self.popup(env, anchor, &[(menu::SIGN_OUT, string::SIGN_OUT)]);
+            id::ACCOUNT if self.profiles.is_empty() => {
+                toast(env, &text(env, string::LOADING));
+                load_profiles();
             }
+            id::ACCOUNT => self.account_menu(env),
             id::MINI => self.set_now(env, true),
             id::NOW_CLOSE => self.set_now(env, false),
             id::MINI_PLAY | id::PLAY => p.command(env, Cmd::Toggle),
@@ -623,6 +784,11 @@ impl Ui {
     // ---- Menus ----
 
     fn popup(&self, env: Env, anchor: Obj, items: &[(i32, i32)]) {
+        let items: Vec<_> = items.iter().map(|(id, label)| (*id, text(env, *label))).collect();
+        self.popup_text(env, anchor, &items);
+    }
+
+    fn popup_text(&self, env: Env, anchor: Obj, items: &[(i32, String)]) {
         let Some(act) = &self.act else { return };
         let m = new!(env, "android/widget/PopupMenu(Landroid/content/Context;Landroid/view/View;)V", act, anchor);
         let menu = call!(env, m, "android/widget/PopupMenu.getMenu()Landroid/view/Menu;").obj();
@@ -634,7 +800,7 @@ impl Ui {
                 0,
                 *id,
                 0,
-                env.str(&text(env, *label))
+                env.str(label)
             );
         }
         call!(
@@ -644,6 +810,53 @@ impl Ui {
             env.own("On", 0)
         );
         call!(env, m, "android/widget/PopupMenu.show()V");
+    }
+
+    /// Profiles of the signed-in account, the active one ticked, then sign out.
+    fn account_menu(&self, env: Env) {
+        let active = auth::active_profile();
+        let mut items: Vec<(i32, String)> = Vec::new();
+        for (i, p) in self.profiles.iter().enumerate() {
+            let on = match &active {
+                Some(a) => a.page_id == p.page_id && a.auth_user == p.auth_user,
+                None => p.page_id.is_none() && p.auth_user == 0,
+            };
+            let mut label = if on { format!("✓  {}", p.name) } else { p.name.clone() };
+            if !p.handle.is_empty() {
+                label += &format!("  ·  {}", p.handle);
+            }
+            items.push((menu::PROFILE + i as i32, label));
+        }
+        items.push((menu::SIGN_OUT, text(env, string::SIGN_OUT)));
+        self.popup_text(env, self.view(env, id::ACCOUNT), &items);
+    }
+
+    fn profiles_arrived(&mut self, env: Env, result: Result<Vec<Profile>, String>) {
+        match result {
+            Ok(list) => self.profiles = list,
+            Err(e) => {
+                // Still offer to sign out.
+                crate::jni::log(&format!("profiles: {e}"));
+                toast(env, &text(env, string::PROFILES_FAILED));
+            }
+        }
+        if self.visible && self.act.is_some() && innertube::load_cookie_header().is_some() {
+            self.account_menu(env);
+        }
+    }
+
+    /// Everything account-specific on screen is stale now.
+    fn identity_changed(&mut self, env: Env) {
+        self.loaded = None;
+        let page = match self.stack.first().map(|s| s.0.clone()).or(self.page.clone()) {
+            Some(Page::Tab(t)) => Page::Tab(t),
+            _ => Page::Tab(Tab::Home),
+        };
+        self.stack.clear();
+        self.leave_search();
+        self.page = Some(page.clone());
+        set_text(env, self.view(env, id::SEARCH), "");
+        self.open(env, page, true);
     }
 
     fn row_menu(&mut self, env: Env, list: i32, pos: usize, view: Global, p: &Player) {
@@ -678,10 +891,18 @@ impl Ui {
         if item == menu::SIGN_OUT {
             let _ = auth::delete_cookie();
             fetch::forget_visitor();
-            self.loaded = None;
-            self.stack.clear();
+            self.profiles.clear();
             toast(env, &text(env, string::SIGNED_OUT));
-            return self.open(env, Page::Tab(Tab::Home), true);
+            return self.identity_changed(env);
+        }
+        if item >= menu::PROFILE {
+            let Some(profile) = self.profiles.get((item - menu::PROFILE) as usize).cloned() else { return };
+            if let Err(e) = auth::set_active_profile(&profile) {
+                crate::jni::log(&format!("profile: {e}"));
+                return toast(env, &text(env, string::PROFILES_FAILED));
+            }
+            toast(env, &profile.name);
+            return self.identity_changed(env);
         }
         let Some((track, pos)) = self.target.take() else { return };
         match item {
@@ -1037,10 +1258,9 @@ impl Ui {
         }
         self.close_web(env);
         fetch::forget_visitor();
-        self.loaded = None;
-        if let Some(page) = self.page.clone() {
-            self.open(env, page, true);
-        }
+        self.identity_changed(env);
+        // Shows the picker, because the music may live on another profile of this account.
+        load_profiles();
         thread::spawn(|| {
             let cookie = innertube::load_cookie_header();
             let visitor = fetch::visitor(cookie.as_deref());
@@ -1060,6 +1280,19 @@ impl Ui {
 
 fn cookies(env: Env) -> Obj {
     call_static!(env, "android/webkit/CookieManager.getInstance()Landroid/webkit/CookieManager;").obj()
+}
+
+fn load_profiles() {
+    thread::spawn(|| {
+        let result = match innertube::load_cookie_header() {
+            Some(cookie) => {
+                let web = CLIENTS[3];
+                auth::fetch_profiles(&innertube::make_agent(), &cookie, web.user_agent, web.version)
+            }
+            None => return,
+        };
+        post(Ev::Profiles(result));
+    });
 }
 
 fn load_lyrics(track: Track) {

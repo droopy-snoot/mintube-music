@@ -47,6 +47,10 @@ pub enum Ev {
     LongItem(i32, usize, Global),
     Menu(i32),
     Search(String),
+    Typed(String),
+    /// Results for a search: its sequence number, whether they are suggestions, and the rows.
+    Found(u64, bool, Result<Vec<ListRow>, String>),
+    Profiles(Result<Vec<auth::Profile>, String>),
     SeekDrag(i32),
     SeekDone(i32),
     Page(String),
@@ -79,14 +83,18 @@ pub enum Timer {
     Idle = 2,
     /// The now-playing sheet finished sliding out.
     Closed = 3,
+    /// Typing paused briefly: fetch suggestions.
+    Suggest = 4,
+    /// Typing stopped: run the full search.
+    Settle = 5,
 }
-const TIMERS: [Timer; 3] = [Timer::Tick, Timer::Idle, Timer::Closed];
+const TIMERS: [Timer; 5] = [Timer::Tick, Timer::Idle, Timer::Closed, Timer::Suggest, Timer::Settle];
 
 struct Sys {
     context: Global,
     handler: Global,
     drain: Global,
-    timers: [Global; 3],
+    timers: [Global; TIMERS.len()],
 }
 static SYS: OnceLock<Sys> = OnceLock::new();
 static INBOX: Mutex<VecDeque<Ev>> = Mutex::new(VecDeque::new());
@@ -253,6 +261,9 @@ fn native(class: &str, method: &str) -> *mut c_void {
         ("On", "onItemLongClick") => on_long_item as *mut c_void,
         ("On", "onEditorAction") => on_editor as *mut c_void,
         ("On", "onMenuItemClick") => on_menu as *mut c_void,
+        ("On", "beforeTextChanged") => on_text_before as *mut c_void,
+        ("On", "onTextChanged") => on_text as *mut c_void,
+        ("On", "afterTextChanged") => on_text_after as *mut c_void,
         ("On", "onProgressChanged") => on_progress as *mut c_void,
         ("On", "onStartTrackingTouch") => on_track_start as *mut c_void,
         ("On", "onStopTrackingTouch") => on_track_stop as *mut c_void,
@@ -364,6 +375,12 @@ extern "system" fn on_editor(e: Raw, _: Obj, view: Obj, _: i32, key: Obj) -> boo
     }
     true
 }
+extern "system" fn on_text_before(_: Raw, _: Obj, _: Obj, _: i32, _: i32, _: i32) {}
+extern "system" fn on_text(e: Raw, _: Obj, s: Obj, _: i32, _: i32, _: i32) {
+    let env = Env(e);
+    emit(Ev::Typed(env.string(call!(env, s, "java/lang/Object.toString()Ljava/lang/String;").obj())));
+}
+extern "system" fn on_text_after(_: Raw, _: Obj, _: Obj) {}
 extern "system" fn on_menu(e: Raw, _: Obj, item: Obj) -> bool {
     emit(Ev::Menu(call!(Env(e), item, "android/view/MenuItem.getItemId()I").int()));
     true

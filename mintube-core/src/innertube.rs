@@ -15,6 +15,9 @@ const PLAYER_URL_YT: &str = "https://www.youtube.com/youtubei/v1/player?prettyPr
 const PLAYER_URL_YTM: &str = "https://music.youtube.com/youtubei/v1/player?prettyPrint=false";
 const SEARCH_URL_YTM: &str = "https://music.youtube.com/youtubei/v1/search?prettyPrint=false";
 const BROWSE_URL_YTM: &str = "https://music.youtube.com/youtubei/v1/browse?prettyPrint=false";
+#[cfg(any(target_os = "android", test))]
+#[cfg_attr(test, allow(dead_code))]
+const SUGGEST_URL_YTM: &str = "https://music.youtube.com/youtubei/v1/music/get_search_suggestions?prettyPrint=false";
 const NEXT_URL_YTM: &str = "https://music.youtube.com/youtubei/v1/next?prettyPrint=false";
 const PROBE_BYTES: usize = 16 * 1024;
 const URL_SAFETY_MARGIN_SECS: i64 = 300;
@@ -421,12 +424,15 @@ pub fn probe_client(
 ) -> ProbeOutcome {
     let endpoint = if profile.use_ytm_host { PLAYER_URL_YTM } else { PLAYER_URL_YT };
     let origin = if profile.use_ytm_host { ORIGIN_YTM } else { ORIGIN_YT };
-    let payload = json!({
+    let mut payload = json!({
         "videoId": video_id,
         "context": build_client_json(profile, visitor_data),
         "contentCheckOk": true,
         "racyCheckOk": true,
     });
+    if profile.send_auth && cookie.is_some() {
+        crate::auth::act_as_profile(&mut payload);
+    }
     let mut req = agent
         .post(endpoint)
         .set("User-Agent", profile.user_agent)
@@ -443,7 +449,7 @@ pub fn probe_client(
                 .set("Cookie", c)
                 .set("X-Origin", origin)
                 .set("Referer", &format!("{origin}/"))
-                .set("X-Goog-AuthUser", "0");
+                .set("X-Goog-AuthUser", &crate::auth::auth_user());
             if let Some(auth) = crate::auth::build_auth_header(c, origin, now_unix_i64().max(0) as u64) {
                 req = req.set("Authorization", &auth);
             }
@@ -795,13 +801,17 @@ fn send_ytm_once(
         .set("Referer", "https://music.youtube.com/")
         .set("Content-Type", "application/json");
     if let Some(c) = cookie {
-        req = req.set("Cookie", c).set("X-Goog-AuthUser", "0");
+        req = req.set("Cookie", c).set("X-Goog-AuthUser", &crate::auth::auth_user());
         if let Some(auth) = crate::auth::build_auth_header(c, ORIGIN_YTM, now_unix_i64().max(0) as u64) {
             req = req.set("Authorization", &auth);
         }
     }
+    let mut body = body.clone();
+    if cookie.is_some() {
+        crate::auth::act_as_profile(&mut body);
+    }
     let resp = req
-        .send_json(body.clone())
+        .send_json(body)
         .map_err(|e| format!("request failed: {e}"))?;
     if let Some(c) = cookie {
         let _ = crate::auth::persist_set_cookies(c, &resp.set_cookies());
@@ -872,6 +882,44 @@ pub fn fetch_browse_rows(
     let mut out = Vec::new();
     collect_rows(&json, &mut out, limit, prefer_collections);
     Ok(out)
+}
+
+/// Songs, artists, albums and playlists matching a half-typed query. Roughly three times faster
+/// and five times smaller than a full search.
+#[cfg(any(target_os = "android", test))]
+#[cfg_attr(test, allow(dead_code))]
+pub fn search_suggestions(
+    agent: &crate::http::Client,
+    input: &str,
+    visitor_data: Option<&str>,
+    cookie: Option<&str>,
+) -> Result<Vec<ListRow>, String> {
+    let body = json!({ "input": input, "context": build_client_json(CLIENTS[3], visitor_data) });
+    let json = post_ytm_json(agent, SUGGEST_URL_YTM, body, cookie)?;
+    let mut out = Vec::new();
+    collect_suggestions(&json, &mut out);
+    Ok(out)
+}
+
+#[cfg(any(target_os = "android", test))]
+fn collect_suggestions(v: &Value, out: &mut Vec<ListRow>) {
+    match v {
+        Value::Object(map) => {
+            let Some(item) = map.get("musicResponsiveListItemRenderer") else {
+                return map.values().for_each(|c| collect_suggestions(c, out));
+            };
+            // Only artists, albums and playlists carry a page of their own; their play overlay
+            // must not make them look like songs.
+            let is_page = item.get("navigationEndpoint").is_some_and(|n| n.get("browseEndpoint").is_some());
+            if is_page {
+                collect_rows(v, out, usize::MAX, true);
+            } else if let Some(t) = parse_responsive_track(item) {
+                push_unique_row(out, ListRow::Track(t));
+            }
+        }
+        Value::Array(arr) => arr.iter().for_each(|c| collect_suggestions(c, out)),
+        _ => {}
+    }
 }
 
 /// Songs YouTube Music would play after `video_id` (its automatic "radio" queue), seed first.
@@ -1329,7 +1377,11 @@ fn parse_responsive_track(item: &Value) -> Option<Track> {
     for part in meta.split('•').map(str::trim).filter(|s| !s.is_empty()) {
         if looks_like_duration(part) {
             duration = part.to_owned();
-        } else if artist.is_empty() && !matches!(part, "Song" | "Video" | "Album" | "Single") {
+        } else if artist.is_empty()
+            && !matches!(part, "Song" | "Video" | "Album" | "Single")
+            && !part.ends_with(" views")
+            && !part.ends_with(" plays")
+        {
             artist = part.to_owned();
         }
     }
@@ -1509,6 +1561,24 @@ mod tests {
             }
             _ => panic!("expected Track"),
         }
+    }
+
+    #[test]
+    fn suggestions_tell_songs_from_pages() {
+        let col = |t: &str| json!({ "musicResponsiveListItemFlexColumnRenderer": { "text": { "runs": [{ "text": t }] } } });
+        let overlay = json!({ "playEndpoint": { "watchEndpoint": { "videoId": "5NV6Rdv1a3I" } } });
+        let v = json!([
+            { "musicResponsiveListItemRenderer": {
+                "navigationEndpoint": { "browseEndpoint": { "browseId": "UCabc" } },
+                "overlay": overlay, "flexColumns": [col("Tim Maia"), col("5.84M monthly audience")] } },
+            { "musicResponsiveListItemRenderer": {
+                "navigationEndpoint": { "watchEndpoint": { "videoId": "5NV6Rdv1a3I" } },
+                "overlay": overlay, "flexColumns": [col("Sossego"), col("Song • Tim Maia • 90M plays")] } }
+        ]);
+        let mut out = Vec::new();
+        collect_suggestions(&v, &mut out);
+        assert!(matches!(&out[0], ListRow::Collection(c) if c.browse_id == "UCabc" && c.title == "Tim Maia"));
+        assert!(matches!(&out[1], ListRow::Track(t) if t.title == "Sossego" && t.artist == "Tim Maia"));
     }
 
     #[test]

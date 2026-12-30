@@ -40,4 +40,5 @@
     <string name="save_failed">Could not save</string>
     <string name="track_failed">Could not play “%s”</string>
     <string name="channel">Playback</string>
+    <string name="profiles_failed">Could not load your profiles</string>
 </resources>
