@@ -20,7 +20,7 @@ Installers:
     InstallerType: inno
     Scope: user
     InstallerUrl: https://github.com/droopy-snoot/mintube-music/releases/download/v1.0.0/mintube-music-v1.0.0-x86_64-windows-setup.exe
-    InstallerSha256: 0000000000000000000000000000000000000000000000000000000000000000
+    InstallerSha256: BA131C1F5A983C56E965EDCE3C7E2775396DBA8CC5E1CAE1107EC5A114BCF386
     InstallerSwitches:
       Silent: /VERYSILENT /NORESTART /CURRENTUSER
 ManifestType: singleton

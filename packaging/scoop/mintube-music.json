@@ -10,7 +10,7 @@
     "architecture": {
         "64bit": {
             "url": "https://github.com/droopy-snoot/mintube-music/releases/download/v1.0.0/mintube-music-v1.0.0-x86_64-windows.zip",
-            "hash": "0000000000000000000000000000000000000000000000000000000000000000"
+            "hash": "bef2ccc8bd75924215e689aad61d612688936625c347b2a8a457fbabfb0ea25c"
         }
     },
     "bin": "mintube-music.exe",
