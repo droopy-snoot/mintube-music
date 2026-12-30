@@ -1,0 +1,21 @@
+O MinTube Music toca o YouTube Music em um app de cerca de 2 MB, escrito inteiramente em Rust.
+
+<b>Pensado para a bateria</b>
+* Cada música é baixada de uma vez só; depois a rede fica quieta até a próxima
+* A decodificação é feita pelo serviço de mídia do próprio Android, então o app dorme enquanto a música toca
+* Sem consultas periódicas, sem tarefas em segundo plano, interface em preto puro
+
+<b>Recursos</b>
+* Busca e Início sem precisar de conta
+* Login opcional para curtidas, playlists, álbuns e artistas
+* Reprodução sem pausas entre faixas e rádio automática
+* Letras sincronizadas; toque em um verso para ir até ele
+* Salve músicas para ouvir offline
+* Fila, aleatório, repetir e controles na tela de bloqueio, fones e Bluetooth
+
+<b>Privado</b>
+* Sem anúncios, análises ou rastreadores
+* Nenhuma permissão além de rede e reprodução em segundo plano
+* Conversa apenas com YouTube/Google e, para letras, lrclib.net
+
+Sem vínculo com o YouTube ou o Google.

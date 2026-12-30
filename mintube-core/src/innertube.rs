@@ -91,7 +91,7 @@ pub const CLIENTS: &[ClientProfile] = &[
     },
 ];
 
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct Track {
     pub id: String,
     pub title: String,
@@ -555,9 +555,12 @@ pub fn resolve_track(
                 from_cache: false,
             });
         }
-        h.fail = h.fail.saturating_add(1);
-        if h.fail >= 2 {
-            h.cooldown_until = now + COOLDOWN_SECS;
+        // Being offline says nothing about the client; only count answers YouTube actually gave.
+        if !res.status.starts_with("HTTP_ERR") {
+            h.fail = h.fail.saturating_add(1);
+            if h.fail >= 2 {
+                h.cooldown_until = now + COOLDOWN_SECS;
+            }
         }
         last_status = format!("{}:{}", profile.key, res.status);
     }
@@ -774,6 +777,56 @@ pub fn fetch_browse_rows(
     let mut out = Vec::new();
     collect_rows(&json, &mut out, limit, prefer_collections);
     Ok(out)
+}
+
+/// Songs YouTube Music would play after `video_id` (its automatic "radio" queue), seed first.
+#[cfg(any(target_os = "android", test))]
+#[cfg_attr(test, allow(dead_code))]
+pub fn fetch_radio(
+    agent: &crate::http::Client,
+    video_id: &str,
+    visitor_data: Option<&str>,
+    cookie: Option<&str>,
+) -> Result<Vec<Track>, String> {
+    let body = json!({
+        "videoId": video_id,
+        "playlistId": format!("RDAMVM{video_id}"),
+        "isAudioOnly": true,
+        "context": build_client_json(CLIENTS[3], visitor_data),
+    });
+    let json = post_ytm_json(agent, NEXT_URL_YTM, body, cookie)?;
+    let mut out = Vec::new();
+    collect_radio(&json, &mut out);
+    Ok(out)
+}
+
+#[cfg(any(target_os = "android", test))]
+fn collect_radio(v: &Value, out: &mut Vec<Track>) {
+    match v {
+        Value::Object(map) => {
+            if let Some(item) = map.get("playlistPanelVideoRenderer") {
+                let id = item.get("videoId").and_then(Value::as_str).filter(|s| s.len() == 11);
+                let title = item.get("title").map(join_runs_text).unwrap_or_default();
+                if let (Some(id), false) = (id, title.is_empty()) {
+                    let byline = item.get("longBylineText").map(join_runs_text).unwrap_or_default();
+                    if !out.iter().any(|t| t.id == id) {
+                        out.push(Track {
+                            id: id.to_owned(),
+                            title,
+                            artist: byline.split('•').next().unwrap_or("").trim().to_owned(),
+                            duration: item.get("lengthText").map(join_runs_text).unwrap_or_default(),
+                            thumb_url: extract_thumb_url(item),
+                            local_path: None,
+                        });
+                    }
+                }
+                return;
+            }
+            map.values().for_each(|c| collect_radio(c, out));
+        }
+        Value::Array(arr) => arr.iter().for_each(|c| collect_radio(c, out)),
+        _ => {}
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -1361,6 +1414,20 @@ mod tests {
             }
             _ => panic!("expected Track"),
         }
+    }
+
+    #[test]
+    fn parses_radio_queue_without_duplicates() {
+        let item = json!({ "playlistPanelVideoRenderer": {
+            "videoId": "5NV6Rdv1a3I",
+            "title": { "runs": [{ "text": "Get Lucky" }] },
+            "longBylineText": { "runs": [{ "text": "Daft Punk" }, { "text": " • " }, { "text": "RAM" }] },
+            "lengthText": { "runs": [{ "text": "4:09" }] }
+        }});
+        let mut out = Vec::new();
+        collect_radio(&json!({ "contents": [item, item, { "other": 1 }] }), &mut out);
+        assert_eq!(out.len(), 1);
+        assert_eq!((out[0].artist.as_str(), out[0].duration.as_str()), ("Daft Punk", "4:09"));
     }
 
     #[test]

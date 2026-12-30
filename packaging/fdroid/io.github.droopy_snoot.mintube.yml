@@ -1,0 +1,36 @@
+AntiFeatures:
+  NonFreeNet:
+    en-US: Depends on YouTube Music.
+Categories:
+  - Multimedia
+  - Online Media Player
+License: MIT
+AuthorName: droopy-snoot
+SourceCode: https://github.com/droopy-snoot/mintube-music
+IssueTracker: https://github.com/droopy-snoot/mintube-music/issues
+Changelog: https://github.com/droopy-snoot/mintube-music/releases
+
+AutoName: MinTube Music
+
+RepoType: git
+Repo: https://github.com/droopy-snoot/mintube-music.git
+
+Builds:
+  - versionName: 1.0.0
+    versionCode: 1
+    commit: android-v1.0.0
+    sudo:
+      - apt-get update
+      - apt-get install -y gcc libc-dev rustup
+    output: android/target/mintube-music.apk
+    build:
+      - sdkmanager 'platforms;android-35' 'build-tools;35.0.0'
+      - cd android/apk
+      - ANDROID_NDK_HOME=$$NDK$$ cargo run --release --locked
+    ndk: r28c
+
+AutoUpdateMode: Version
+UpdateCheckMode: Tags ^android-v[\d.]+$
+UpdateCheckData: android/AndroidManifest.xml|versionCode="(\d+)"|.|versionName="([\d.]+)"
+CurrentVersion: 1.0.0
+CurrentVersionCode: 1

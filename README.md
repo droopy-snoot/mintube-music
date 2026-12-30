@@ -4,7 +4,7 @@
 
 # MinTube Music
 
-**A standalone, pure-Rust YouTube Music desktop player.**
+**A standalone, pure-Rust YouTube Music player for desktop and [Android](#android).**
 
 [![Release](https://img.shields.io/github/v/release/droopy-snoot/mintube-music?color=2DD4BF&label=release&style=flat-square)](https://github.com/droopy-snoot/mintube-music/releases/latest)
 [![Rust](https://img.shields.io/badge/Rust-100%25%20native-F74C00?logo=rust&logoColor=white&style=flat-square)](https://www.rust-lang.org/)
@@ -148,6 +148,36 @@ Guest search works right away with no account. To unlock **Home, Playlists, Fav,
 
 ---
 
+## Android
+
+The same engine in a native phone app: **about 2 MB** covering three CPU architectures, Android 8.0+, no Java, Kotlin, or Gradle.
+
+- **Sleeps while it plays** — a song is fetched in one burst, then Android's media service plays it from disk. In a 20-second emulator sample with the screen off, the app's process used no measurable CPU time and was never scheduled.
+- **Gapless** — the next song is fetched while the radio is still awake and handed to the system in advance.
+- **Native** — system widgets, codecs, and TLS over JNI; pure black UI; lock screen, headset, and Bluetooth controls.
+- **Complete** — search, Home, library, song radio, queue, synced lyrics, and offline songs, in English and Portuguese.
+- **Private** — only network and background-playback permissions; no ads, analytics, or trackers.
+
+Signing in is optional. It opens Google's page in the system WebView, which is destroyed once you are signed in; the session stays in the app's private storage.
+
+<details>
+<summary><b>Build the APK</b></summary>
+
+Needs [rustup](https://rustup.rs), the Android SDK (`platforms;android-35`, `build-tools;35.0.0`), and an NDK. `ANDROID_HOME` defaults to `~/Android/Sdk`.
+
+```sh
+cd android/apk
+cargo run --release --locked                   # unsigned, all ABIs
+cargo run --release --locked -- --sign-debug   # installable test build (needs a JDK for apksigner)
+adb install -r ../target/mintube-music.apk
+```
+
+Android requires a few `Activity`/`Service` subclasses to exist as bytecode. The builder writes that 4.6 KB `classes.dex` directly from [`android/src/classes.rs`](android/src/classes.rs); every method in it is a `native` stub implemented in Rust. The F-Droid recipe lives in [`packaging/fdroid/`](packaging/fdroid/) and the store listing in `fastlane/`.
+
+</details>
+
+---
+
 ## Architecture
 
 ```mermaid
@@ -226,4 +256,4 @@ cargo build --release --locked --manifest-path mintube-core\Cargo.toml
 
 ## License & Security
 
-Released under the [MIT License](LICENSE). See [SECURITY.md](SECURITY.md) for the security model, `cookies.txt` protection, and responsible disclosure.
+Released under the [MIT License](LICENSE). Some Android icons come from [Material Icons](https://github.com/google/material-design-icons) (Apache-2.0). Not affiliated with YouTube or Google. See [SECURITY.md](SECURITY.md) for the security model, `cookies.txt` protection, and responsible disclosure.

@@ -1,0 +1,1 @@
+Tiny, battery-first YouTube Music player in pure Rust

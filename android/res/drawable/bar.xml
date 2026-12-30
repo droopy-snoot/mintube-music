@@ -1,0 +1,8 @@
+<layer-list xmlns:android="http://schemas.android.com/apk/res/android">
+    <item android:id="@android:id/background">
+        <color android:color="@color/raised" />
+    </item>
+    <item android:id="@android:id/progress">
+        <clip android:drawable="@color/accent" />
+    </item>
+</layer-list>

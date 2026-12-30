@@ -1,0 +1,10 @@
+[package]
+name = "mintube-apk"
+version = "1.0.0"
+edition = "2021"
+description = "Builds the MinTube Music APK without Gradle, Java or Kotlin"
+license = "MIT"
+publish = false
+
+[dependencies]
+sha1 = "0.10"

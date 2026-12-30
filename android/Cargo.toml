@@ -1,0 +1,24 @@
+[package]
+name = "mintube-android"
+version = "1.0.0"
+edition = "2021"
+description = "MinTube Music for Android: a pure-Rust, battery-first YouTube Music player"
+license = "MIT"
+publish = false
+
+[lib]
+name = "mintube"
+crate-type = ["cdylib"]
+
+[dependencies]
+jni-sys = "0.3"
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+sha1 = "0.10"
+
+[profile.release]
+opt-level = "z"
+lto = "fat"
+codegen-units = 1
+strip = "symbols"
+panic = "abort"

@@ -1,0 +1,10 @@
+<resources>
+    <!-- Pure black: unlit pixels cost nothing on OLED. -->
+    <color name="bg">#FF000000</color>
+    <color name="raised">#FF1A1A1D</color>
+    <color name="text">#FFF2F2F4</color>
+    <color name="dim">#FF9C9CA6</color>
+    <color name="accent">#FF2DD4BF</color>
+    <color name="on_accent">#FF00201C</color>
+    <color name="icon_bg">#FF14181A</color>
+</resources>

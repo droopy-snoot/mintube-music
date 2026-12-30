@@ -1,0 +1,43 @@
+<resources>
+    <string name="app_name" translatable="false">MinTube Music</string>
+    <string name="search_hint">Search songs</string>
+    <string name="home">Home</string>
+    <string name="liked">Liked</string>
+    <string name="playlists">Playlists</string>
+    <string name="albums">Albums</string>
+    <string name="artists">Artists</string>
+    <string name="offline">Offline</string>
+    <string name="loading">Loading…</string>
+    <string name="empty">Nothing here yet</string>
+    <string name="offline_empty">Songs you save appear here and play without a connection</string>
+    <string name="no_results">No songs found</string>
+    <string name="load_failed">Could not load. Tap to try again.</string>
+    <string name="sign_in_hint">Tap to sign in and see your library</string>
+    <string name="sign_in">Sign in</string>
+    <string name="sign_out">Sign out</string>
+    <string name="signed_in">Signed in</string>
+    <string name="signed_out">Signed out</string>
+    <string name="session_expired">Session expired. Sign in again.</string>
+    <string name="play">Play</string>
+    <string name="pause">Pause</string>
+    <string name="next">Next</string>
+    <string name="previous">Previous</string>
+    <string name="shuffle">Shuffle</string>
+    <string name="repeat">Repeat</string>
+    <string name="queue">Queue</string>
+    <string name="lyrics">Lyrics</string>
+    <string name="no_lyrics">No lyrics for this song</string>
+    <string name="close">Close</string>
+    <string name="position">Position</string>
+    <string name="account">Account</string>
+    <string name="play_next">Play next</string>
+    <string name="add_queue">Add to queue</string>
+    <string name="remove_queue">Remove from queue</string>
+    <string name="save">Save offline</string>
+    <string name="unsave">Remove offline copy</string>
+    <string name="saving">Saving…</string>
+    <string name="saved">Saved offline</string>
+    <string name="save_failed">Could not save</string>
+    <string name="track_failed">Could not play “%s”</string>
+    <string name="channel">Playback</string>
+</resources>

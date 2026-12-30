@@ -1,0 +1,45 @@
+name: Android
+
+on:
+  push:
+    tags:
+      - "android-v*"
+  pull_request:
+    branches: [main]
+    paths:
+      - "android/**"
+      - "mintube-core/src/auth.rs"
+      - "mintube-core/src/innertube.rs"
+      - ".github/workflows/android.yml"
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          persist-credentials: false
+
+      - name: Check that the tag matches the manifest
+        if: github.ref_type == 'tag'
+        env:
+          TAG: ${{ github.ref_name }}
+        run: grep -qF "android:versionName=\"${TAG#android-v}\"" android/AndroidManifest.xml
+
+      # The pinned toolchain and targets come from android/rust-toolchain.toml.
+      - name: Test the APK builder
+        working-directory: android/apk
+        run: cargo test --locked
+
+      - name: Build APK (unsigned)
+        working-directory: android/apk
+        run: cargo run --release --locked
+
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        with:
+          name: mintube-music-android-unsigned
+          path: android/target/mintube-music.apk

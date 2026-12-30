@@ -1,0 +1,21 @@
+MinTube Music plays YouTube Music in an app of about 2 MB, written entirely in Rust.
+
+<b>Built around your battery</b>
+* Each song is downloaded in one quick burst, then the network is left alone until the next one
+* Decoding is done by Android's own media service, so the app sleeps while music plays
+* No polling, no background jobs, pure black interface
+
+<b>Features</b>
+* Search and Home without an account
+* Optional sign-in for liked songs, playlists, albums and artists
+* Gapless playback and automatic song radio
+* Synced lyrics; tap a line to jump to it
+* Save songs for offline listening
+* Queue, shuffle, repeat, lock screen, headset and Bluetooth controls
+
+<b>Private</b>
+* No ads, analytics or trackers
+* No permissions beyond network access and background playback
+* Talks only to YouTube/Google and, for lyrics, lrclib.net
+
+Not affiliated with YouTube or Google.

@@ -1,0 +1,1073 @@
+//! The interface: plain system widgets inflated from XML. Nothing is drawn unless something
+//! changed, and nothing at all runs while the app is off screen.
+
+use std::collections::HashMap;
+use std::sync::Mutex;
+use std::thread;
+
+use crate::auth::{self, AuthStatus};
+use crate::fetch::{self, lock};
+use crate::innertube::{self, ListRow, LyricsData, Track, CLIENTS};
+use crate::jni::{Env, Global, Obj};
+use crate::player::{system_service, Cmd, Player, Repeat, HERO_PX};
+use crate::r::{color, drawable, id, layout, string};
+use crate::{art, cancel, context, later, post, runnable, text, toast, Ev, Timer};
+
+const VISIBLE: i32 = 0;
+const GONE: i32 = 8;
+const ROW_PX: u32 = 160;
+const LYRIC_LEAD_MS: i64 = 250;
+const LOGIN_URL: &str = "https://accounts.google.com/ServiceLogin?ltmpl=music&service=youtube&continue=https%3A%2F%2Fmusic.youtube.com%2F";
+
+const TABS: [(i32, Tab); 6] = [
+    (id::TAB_HOME, Tab::Home),
+    (id::TAB_LIKED, Tab::Liked),
+    (id::TAB_PLAYLISTS, Tab::Playlists),
+    (id::TAB_ALBUMS, Tab::Albums),
+    (id::TAB_ARTISTS, Tab::Artists),
+    (id::TAB_OFFLINE, Tab::Offline),
+];
+
+#[derive(Clone, Copy, PartialEq, Eq, Hash)]
+enum Tab {
+    Home,
+    Liked,
+    Playlists,
+    Albums,
+    Artists,
+    Offline,
+}
+
+impl Tab {
+    /// Browse id and whether rows are collections; `None` for the local tab.
+    fn browse(self) -> Option<(&'static str, bool)> {
+        Some(match self {
+            Tab::Home => ("FEmusic_home", false),
+            Tab::Liked => ("FEmusic_liked_videos", false),
+            Tab::Playlists => ("FEmusic_liked_playlists", true),
+            Tab::Albums => ("FEmusic_liked_albums", true),
+            Tab::Artists => ("FEmusic_library_corpus_track_artists", true),
+            Tab::Offline => return None,
+        })
+    }
+}
+
+#[derive(Clone, PartialEq, Eq)]
+enum Page {
+    Tab(Tab),
+    Search(String),
+    Collection(String),
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Panel {
+    Art,
+    Queue,
+    Lyrics,
+}
+
+mod menu {
+    pub const PLAY_NEXT: i32 = 1;
+    pub const ADD: i32 = 2;
+    pub const SAVE: i32 = 3;
+    pub const UNSAVE: i32 = 4;
+    pub const REMOVE: i32 = 5;
+    pub const SIGN_OUT: i32 = 6;
+}
+
+/// What the list adapters show. Kept apart from [`Ui`] because the system calls adapters back in
+/// the middle of our own calls.
+enum Cell {
+    Row { id: String, title: String, sub: String, time: String, art: String },
+    Line { text: String, on: bool },
+}
+struct Lists {
+    cells: [Vec<Cell>; 2],
+    /// Highlighted song id.
+    playing: String,
+}
+static LISTS: Mutex<Lists> = Mutex::new(Lists { cells: [Vec::new(), Vec::new()], playing: String::new() });
+const MAIN: i32 = 0;
+const PANEL: i32 = 1;
+
+pub fn row_count(list: i32) -> usize {
+    lock(&LISTS).cells[list as usize].len()
+}
+
+pub fn row_view(env: Env, list: i32, pos: usize, old: Obj, parent: Obj) -> Obj {
+    let lists = lock(&LISTS);
+    let cell = lists.cells[list as usize].get(pos);
+    let (want, res) = match cell {
+        Some(Cell::Line { .. }) => (id::LINE, layout::LINE),
+        _ => (id::ROW_TITLE, layout::ROW),
+    };
+    let mut view = old;
+    if view.is_null() || find(env, view, want).is_null() {
+        let ctx = call!(env, parent, "android/view/View.getContext()Landroid/content/Context;").obj();
+        let inf = call_static!(
+            env,
+            "android/view/LayoutInflater.from(Landroid/content/Context;)Landroid/view/LayoutInflater;",
+            ctx
+        );
+        view = call!(
+            env,
+            inf.obj(),
+            "android/view/LayoutInflater.inflate(ILandroid/view/ViewGroup;Z)Landroid/view/View;",
+            res,
+            parent,
+            false
+        )
+        .obj();
+    }
+    match cell {
+        Some(Cell::Row { id: song, title, sub, time, art: url }) => {
+            let t = find(env, view, id::ROW_TITLE);
+            set_text(env, t, title);
+            let on = *song == lists.playing;
+            set_color(env, t, if on { color::ACCENT } else { color::TEXT });
+            let s = find(env, view, id::ROW_SUB);
+            set_text(env, s, sub);
+            show(env, s, !sub.is_empty());
+            set_text(env, find(env, view, id::ROW_TIME), time);
+            set_art(env, find(env, view, id::ROW_ART), url);
+        }
+        Some(Cell::Line { text, on }) => {
+            set_text(env, view, if text.is_empty() { "♪" } else { text });
+            set_color(env, view, if *on { color::ACCENT } else { color::DIM });
+        }
+        None => {}
+    }
+    view
+}
+
+// ---- Small view helpers ----
+
+fn find(env: Env, view: Obj, id: i32) -> Obj {
+    call!(env, view, "android/view/View.findViewById(I)Landroid/view/View;", id).obj()
+}
+fn set_text(env: Env, view: Obj, s: &str) {
+    call!(env, view, "android/widget/TextView.setText(Ljava/lang/CharSequence;)V", env.str(s));
+}
+fn get_color(env: Env, res: i32) -> i32 {
+    call!(env, context(), "android/content/Context.getColor(I)I", res).int()
+}
+fn set_color(env: Env, view: Obj, res: i32) {
+    call!(env, view, "android/widget/TextView.setTextColor(I)V", get_color(env, res));
+}
+fn show(env: Env, view: Obj, on: bool) {
+    call!(env, view, "android/view/View.setVisibility(I)V", if on { VISIBLE } else { GONE });
+}
+/// Show a cached cover, or an empty frame tagged so the bitmap can be dropped in on arrival.
+fn set_art(env: Env, view: Obj, url: &str) {
+    let bmp = art::get(url);
+    call!(env, view, "android/view/View.setTag(Ljava/lang/Object;)V", env.str(url));
+    let b = bmp.as_ref().map_or(std::ptr::null_mut(), |b| b.obj());
+    call!(env, view, "android/widget/ImageView.setImageBitmap(Landroid/graphics/Bitmap;)V", b);
+}
+/// Icon plus spoken label.
+fn set_icon(env: Env, view: Obj, icon: i32, label: i32) {
+    call!(env, view, "android/widget/ImageView.setImageResource(I)V", icon);
+    describe(env, view, label);
+}
+fn describe(env: Env, view: Obj, label: i32) {
+    call!(
+        env,
+        view,
+        "android/view/View.setContentDescription(Ljava/lang/CharSequence;)V",
+        env.str(&text(env, label))
+    );
+}
+fn tint(env: Env, view: Obj, res: i32) {
+    let c = call_static!(
+        env,
+        "android/content/res/ColorStateList.valueOf(I)Landroid/content/res/ColorStateList;",
+        get_color(env, res)
+    );
+    call!(env, view, "android/widget/ImageView.setImageTintList(Landroid/content/res/ColorStateList;)V", c.obj());
+}
+/// Lit icon for a toggle, also announced as selected.
+fn lit(env: Env, view: Obj, on: bool) {
+    tint(env, view, if on { color::ACCENT } else { color::TEXT });
+    call!(env, view, "android/view/View.setSelected(Z)V", on);
+}
+
+fn clock(ms: i64) -> String {
+    let s = ms.max(0) / 1000;
+    match s / 3600 {
+        0 => format!("{}:{:02}", s / 60, s % 60),
+        h => format!("{h}:{:02}:{:02}", s / 60 % 60, s % 60),
+    }
+}
+
+fn track_cell(t: &Track) -> Cell {
+    Cell::Row {
+        id: t.id.clone(),
+        title: t.title.clone(),
+        sub: t.artist.clone(),
+        time: t.duration.clone(),
+        art: art::url(&t.id, t.thumb_url.as_deref(), ROW_PX),
+    }
+}
+
+pub struct Ui {
+    act: Option<Global>,
+    adapters: Option<[Global; 2]>,
+    visible: bool,
+    page: Option<Page>,
+    rows: Vec<ListRow>,
+    /// Pages under an opened collection, with their rows and scroll position.
+    stack: Vec<(Page, Vec<ListRow>, i32)>,
+    /// Tabs already loaded; tapping the active tab again refreshes it.
+    loaded: Option<HashMap<Tab, Vec<ListRow>>>,
+    load: u64,
+    now_open: bool,
+    panel: Panel,
+    lyrics: Option<(String, Option<LyricsData>)>,
+    line: Option<usize>,
+    dragging: bool,
+    web: Option<Global>,
+    target: Option<(Track, usize)>,
+    retry: bool,
+}
+
+impl Ui {
+    pub const fn new() -> Self {
+        Ui {
+            act: None,
+            adapters: None,
+            visible: false,
+            page: None,
+            rows: Vec::new(),
+            stack: Vec::new(),
+            loaded: None,
+            load: 0,
+            now_open: false,
+            panel: Panel::Art,
+            lyrics: None,
+            line: None,
+            dragging: false,
+            web: None,
+            target: None,
+            retry: false,
+        }
+    }
+
+    fn view(&self, env: Env, id: i32) -> Obj {
+        let Some(act) = &self.act else { return std::ptr::null_mut() };
+        call!(env, act, "android/app/Activity.findViewById(I)Landroid/view/View;", id).obj()
+    }
+
+    fn notify(&self, env: Env, list: i32) {
+        if let Some(a) = &self.adapters {
+            call!(env, &a[list as usize], "android/widget/BaseAdapter.notifyDataSetChanged()V");
+        }
+    }
+
+    pub fn handle(&mut self, env: Env, ev: Ev, p: &mut Player) {
+        match ev {
+            Ev::Create(act) => self.create(env, act, p),
+            Ev::Destroy(act) => {
+                let same = self.act.as_ref().is_some_and(|a| {
+                    call!(env, a, "java/lang/Object.equals(Ljava/lang/Object;)Z", &act).bool()
+                });
+                if same {
+                    self.close_web(env);
+                    self.act = None;
+                    self.adapters = None;
+                }
+            }
+            Ev::Start => {
+                self.visible = true;
+                self.player_changed(env, p);
+                self.notify(env, MAIN);
+            }
+            Ev::Stop => {
+                self.visible = false;
+                cancel(Timer::Tick);
+                art::trim();
+            }
+            Ev::Timer(Timer::Tick) => self.tick(env, p),
+            Ev::Timer(_) => {
+                if !self.now_open {
+                    show(env, self.view(env, id::NOW), false);
+                }
+            }
+            Ev::Back => self.back(env),
+            Ev::Click(id) => self.click(env, id, p),
+            Ev::Item(id::LIST, pos) => self.open_row(env, pos, p),
+            Ev::Item(_, pos) => match self.panel {
+                Panel::Queue => p.play_at(env, pos),
+                _ => {
+                    if let Some(ms) = self.lyric_lines().get(pos).and_then(|l| l.time_ms) {
+                        p.command(env, Cmd::Seek(ms as i64));
+                    }
+                }
+            },
+            Ev::LongItem(list, pos, view) => self.row_menu(env, list, pos, view, p),
+            Ev::Menu(item) => self.menu(env, item, p),
+            Ev::Search(q) => {
+                let q = q.trim().to_owned();
+                self.hide_keyboard(env);
+                if !q.is_empty() {
+                    self.stack.clear();
+                    self.open(env, Page::Search(q), false);
+                }
+            }
+            Ev::SeekDrag(ms) => {
+                self.dragging = true;
+                set_text(env, self.view(env, id::TIME_NOW), &clock(ms as i64));
+            }
+            Ev::SeekDone(ms) => {
+                self.dragging = false;
+                p.command(env, Cmd::Seek(ms as i64));
+            }
+            Ev::Page(url) => self.web_page(env, &url),
+            Ev::Rows(load, result) if load == self.load => self.rows_loaded(env, result),
+            Ev::Radio(seed, tracks) => {
+                if p.queue.len() == 1 && p.track().is_some_and(|t| t.id == seed) {
+                    p.extend(env, tracks);
+                }
+            }
+            Ev::Lyrics(id, data) => {
+                if p.track().is_some_and(|t| t.id == id) {
+                    self.lyrics = Some((id, data));
+                    self.render_panel(env, p);
+                    self.tick(env, p);
+                }
+            }
+            Ev::Auth(status) => {
+                let msg = match status {
+                    AuthStatus::SignedIn { account_name, .. } => {
+                        account_name.unwrap_or_else(|| text(env, string::SIGNED_IN))
+                    }
+                    AuthStatus::Expired { .. } => text(env, string::SESSION_EXPIRED),
+                    AuthStatus::Guest => return,
+                };
+                toast(env, &msg);
+            }
+            Ev::Saved(id, ok) => {
+                toast(env, &text(env, if ok { string::SAVED } else { string::SAVE_FAILED }));
+                if self.page == Some(Page::Tab(Tab::Offline)) {
+                    self.open(env, Page::Tab(Tab::Offline), true);
+                }
+                if p.track().is_some_and(|t| t.id == id) {
+                    self.render_now(env, p);
+                }
+            }
+            Ev::Art(url) => self.art_arrived(env, &url, p),
+            _ => {}
+        }
+    }
+
+    fn create(&mut self, env: Env, act: Global, p: &mut Player) {
+        call!(env, &act, "android/app/Activity.setContentView(I)V", layout::MAIN);
+        call!(env, &act, "android/app/Activity.setVolumeControlStream(I)V", 3);
+        self.act = Some(act);
+        let on = env.own("On", 0);
+        let buttons = [
+            id::ACCOUNT, id::STATUS, id::MINI, id::MINI_PLAY, id::MINI_NEXT, id::NOW_CLOSE, id::NOW_SAVE,
+            id::NOW_LYRICS, id::NOW_QUEUE, id::NOW_ART, id::SHUFFLE, id::PREV, id::PLAY, id::NEXT, id::REPEAT,
+        ];
+        for id in buttons.into_iter().chain(TABS.map(|t| t.0)) {
+            let v = self.view(env, id);
+            call!(env, v, "android/view/View.setOnClickListener(Landroid/view/View$OnClickListener;)V", on);
+        }
+        let adapters = [MAIN, PANEL].map(|i| env.global(env.own("Rows", i)));
+        for (list, adapter) in [id::LIST, id::PANEL].into_iter().zip(&adapters) {
+            let v = self.view(env, list);
+            call!(env, v, "android/widget/ListView.setAdapter(Landroid/widget/ListAdapter;)V", adapter);
+            call!(
+                env,
+                v,
+                "android/widget/AdapterView.setOnItemClickListener(Landroid/widget/AdapterView$OnItemClickListener;)V",
+                on
+            );
+            call!(
+                env,
+                v,
+                "android/widget/AdapterView.setOnItemLongClickListener(Landroid/widget/AdapterView$OnItemLongClickListener;)V",
+                on
+            );
+        }
+        self.adapters = Some(adapters);
+        call!(
+            env,
+            self.view(env, id::SEARCH),
+            "android/widget/TextView.setOnEditorActionListener(Landroid/widget/TextView$OnEditorActionListener;)V",
+            on
+        );
+        call!(
+            env,
+            self.view(env, id::SEEK),
+            "android/widget/SeekBar.setOnSeekBarChangeListener(Landroid/widget/SeekBar$OnSeekBarChangeListener;)V",
+            on
+        );
+        if self.now_open {
+            show(env, self.view(env, id::NOW), true);
+        }
+        match self.page.clone() {
+            None => self.open(env, Page::Tab(Tab::Home), false),
+            Some(_) => self.render_rows(env),
+        }
+        self.render_panel(env, p);
+    }
+
+    // ---- Browsing ----
+
+    fn open(&mut self, env: Env, page: Page, refresh: bool) {
+        self.load += 1;
+        self.retry = false;
+        self.rows.clear();
+        self.page = Some(page.clone());
+        if let Page::Tab(tab) = page {
+            if let (false, Some(rows)) = (refresh, self.loaded.as_ref().and_then(|l| l.get(&tab))) {
+                self.rows = rows.clone();
+                return self.render_rows(env);
+            }
+        }
+        self.render_rows(env);
+        self.status(env, string::LOADING);
+        let load = self.load;
+        let signed_in = innertube::load_cookie_header().is_some();
+        match &page {
+            Page::Tab(Tab::Offline) => {
+                self.rows = fetch::offline_tracks().into_iter().map(ListRow::Track).collect();
+                return self.render_rows(env);
+            }
+            Page::Tab(Tab::Home) | Page::Search(_) | Page::Collection(_) => {}
+            Page::Tab(_) if !signed_in => return self.status(env, string::SIGN_IN_HINT),
+            Page::Tab(_) => {}
+        }
+        thread::spawn(move || {
+            let agent = innertube::make_agent();
+            let cookie = innertube::load_cookie_header();
+            let cookie = cookie.as_deref();
+            let visitor = fetch::visitor(cookie);
+            let visitor = visitor.as_deref();
+            let result = match page {
+                Page::Search(q) => innertube::search_songs(&agent, &q, visitor, cookie, 40),
+                Page::Collection(id) => innertube::fetch_browse_rows(&agent, &id, visitor, cookie, false, 200),
+                Page::Tab(t) => {
+                    let (id, collections) = t.browse().unwrap();
+                    innertube::fetch_browse_rows(&agent, id, visitor, cookie, collections, 150)
+                }
+            };
+            post(Ev::Rows(load, result));
+        });
+    }
+
+    fn rows_loaded(&mut self, env: Env, result: Result<Vec<ListRow>, String>) {
+        match result {
+            Ok(rows) => {
+                if let (Some(Page::Tab(t)), false) = (&self.page, rows.is_empty()) {
+                    self.loaded.get_or_insert_default().insert(*t, rows.clone());
+                }
+                self.rows = rows;
+                self.render_rows(env);
+                call!(env, self.view(env, id::LIST), "android/widget/ListView.setSelection(I)V", 0);
+            }
+            Err(e) => {
+                crate::jni::log(&format!("load: {e}"));
+                self.retry = true;
+                self.status(env, string::LOAD_FAILED);
+            }
+        }
+    }
+
+    fn render_rows(&mut self, env: Env) {
+        lock(&LISTS).cells[MAIN as usize] = self
+            .rows
+            .iter()
+            .map(|r| match r {
+                ListRow::Track(t) => track_cell(t),
+                ListRow::Collection(c) => Cell::Row {
+                    id: String::new(),
+                    title: c.title.clone(),
+                    sub: c.subtitle.clone(),
+                    time: "›".to_owned(), // opens a list instead of playing
+                    art: art::url("", c.thumb_url.as_deref(), ROW_PX),
+                },
+            })
+            .collect();
+        self.notify(env, MAIN);
+        if self.rows.is_empty() {
+            self.status(
+                env,
+                match self.page {
+                    Some(Page::Tab(Tab::Offline)) => string::OFFLINE_EMPTY,
+                    Some(Page::Search(_)) => string::NO_RESULTS,
+                    _ => string::EMPTY,
+                },
+            );
+        } else {
+            show(env, self.view(env, id::STATUS), false);
+        }
+        let root = self.stack.first().map(|s| &s.0).or(self.page.as_ref());
+        for (view, tab) in TABS {
+            let on = root == Some(&Page::Tab(tab));
+            let v = self.view(env, view);
+            set_color(env, v, if on { color::ACCENT } else { color::DIM });
+            call!(env, v, "android/view/View.setSelected(Z)V", on);
+        }
+    }
+
+    fn status(&self, env: Env, msg: i32) {
+        let v = self.view(env, id::STATUS);
+        set_text(env, v, &text(env, msg));
+        show(env, v, true);
+    }
+
+    fn open_row(&mut self, env: Env, pos: usize, p: &mut Player) {
+        match self.rows.get(pos).cloned() {
+            Some(ListRow::Collection(c)) => {
+                let list = self.view(env, id::LIST);
+                let at = call!(env, list, "android/widget/AdapterView.getFirstVisiblePosition()I").int();
+                let rows = std::mem::take(&mut self.rows);
+                self.stack.push((self.page.clone().unwrap(), rows, at));
+                self.open(env, Page::Collection(c.browse_id), false);
+            }
+            Some(ListRow::Track(t)) => {
+                // One song from search or home starts a radio; lists play in order.
+                if matches!(self.page, Some(Page::Search(_) | Page::Tab(Tab::Home))) {
+                    let seed = t.id.clone();
+                    p.play_list(env, vec![t], 0);
+                    thread::spawn(move || {
+                        let cookie = innertube::load_cookie_header();
+                        let visitor = fetch::visitor(cookie.as_deref());
+                        let agent = innertube::make_agent();
+                        match innertube::fetch_radio(&agent, &seed, visitor.as_deref(), cookie.as_deref()) {
+                            Ok(tracks) => post(Ev::Radio(seed, tracks)),
+                            Err(e) => crate::jni::log(&format!("radio: {e}")),
+                        }
+                    });
+                } else {
+                    let tracks = |rows: &[ListRow]| -> Vec<Track> {
+                        rows.iter()
+                            .filter_map(|r| match r {
+                                ListRow::Track(t) => Some(t.clone()),
+                                _ => None,
+                            })
+                            .collect()
+                    };
+                    p.play_list(env, tracks(&self.rows), tracks(&self.rows[..pos]).len());
+                }
+            }
+            None => {}
+        }
+    }
+
+    fn back(&mut self, env: Env) {
+        if self.web.is_some() {
+            self.close_web(env);
+        } else if self.now_open {
+            self.set_now(env, false);
+        } else if let Some((page, rows, at)) = self.stack.pop() {
+            self.load += 1;
+            self.retry = false;
+            self.page = Some(page);
+            self.rows = rows;
+            self.render_rows(env);
+            call!(env, self.view(env, id::LIST), "android/widget/ListView.setSelection(I)V", at);
+        } else if matches!(self.page, Some(Page::Search(_))) {
+            set_text(env, self.view(env, id::SEARCH), "");
+            self.open(env, Page::Tab(Tab::Home), false);
+        } else if let Some(act) = &self.act {
+            call!(env, act, "android/app/Activity.moveTaskToBack(Z)Z", true);
+        }
+    }
+
+    fn click(&mut self, env: Env, view: i32, p: &mut Player) {
+        if let Some((_, tab)) = TABS.iter().find(|t| t.0 == view) {
+            let again = self.stack.is_empty() && self.page == Some(Page::Tab(*tab));
+            self.stack.clear();
+            self.hide_keyboard(env);
+            return self.open(env, Page::Tab(*tab), again);
+        }
+        match view {
+            id::STATUS => {
+                if let (true, Some(page)) = (self.retry, self.page.clone()) {
+                    self.open(env, page, true);
+                } else if matches!(self.page, Some(Page::Tab(t)) if t != Tab::Home && t != Tab::Offline)
+                    && innertube::load_cookie_header().is_none()
+                {
+                    self.open_web(env);
+                }
+            }
+            id::ACCOUNT if innertube::load_cookie_header().is_none() => self.open_web(env),
+            id::ACCOUNT => {
+                let anchor = self.view(env, id::ACCOUNT);
+                self.popup(env, anchor, &[(menu::SIGN_OUT, string::SIGN_OUT)]);
+            }
+            id::MINI => self.set_now(env, true),
+            id::NOW_CLOSE => self.set_now(env, false),
+            id::MINI_PLAY | id::PLAY => p.command(env, Cmd::Toggle),
+            id::MINI_NEXT | id::NEXT => p.command(env, Cmd::Next),
+            id::PREV => p.command(env, Cmd::Prev),
+            id::SHUFFLE => p.toggle_shuffle(env),
+            id::REPEAT => p.cycle_repeat(env),
+            id::NOW_LYRICS => self.toggle_panel(env, Panel::Lyrics, p),
+            id::NOW_QUEUE => self.toggle_panel(env, Panel::Queue, p),
+            id::NOW_SAVE => {
+                if let Some(mut t) = p.track().cloned() {
+                    if t.duration.is_empty() {
+                        t.duration = clock(p.duration(env));
+                    }
+                    self.save(env, t);
+                    self.render_now(env, p);
+                }
+            }
+            _ => {}
+        }
+    }
+
+    // ---- Menus ----
+
+    fn popup(&self, env: Env, anchor: Obj, items: &[(i32, i32)]) {
+        let Some(act) = &self.act else { return };
+        let m = new!(env, "android/widget/PopupMenu(Landroid/content/Context;Landroid/view/View;)V", act, anchor);
+        let menu = call!(env, m, "android/widget/PopupMenu.getMenu()Landroid/view/Menu;").obj();
+        for (id, label) in items {
+            call!(
+                env,
+                menu,
+                "android/view/Menu.add(IIILjava/lang/CharSequence;)Landroid/view/MenuItem;",
+                0,
+                *id,
+                0,
+                env.str(&text(env, *label))
+            );
+        }
+        call!(
+            env,
+            m,
+            "android/widget/PopupMenu.setOnMenuItemClickListener(Landroid/widget/PopupMenu$OnMenuItemClickListener;)V",
+            env.own("On", 0)
+        );
+        call!(env, m, "android/widget/PopupMenu.show()V");
+    }
+
+    fn row_menu(&mut self, env: Env, list: i32, pos: usize, view: Global, p: &Player) {
+        let track = if list == id::LIST {
+            match self.rows.get(pos) {
+                Some(ListRow::Track(t)) => t.clone(),
+                _ => return,
+            }
+        } else {
+            match p.queue.get(pos) {
+                Some(t) if self.panel == Panel::Queue => t.clone(),
+                _ => return,
+            }
+        };
+        let offline = if fetch::is_offline(&track.id) {
+            (menu::UNSAVE, string::UNSAVE)
+        } else {
+            (menu::SAVE, string::SAVE)
+        };
+        if list == id::LIST {
+            let items = [(menu::PLAY_NEXT, string::PLAY_NEXT), (menu::ADD, string::ADD_QUEUE), offline];
+            self.popup(env, view.obj(), &items);
+        } else if pos == p.pos {
+            self.popup(env, view.obj(), &[offline]);
+        } else {
+            self.popup(env, view.obj(), &[(menu::REMOVE, string::REMOVE_QUEUE), offline]);
+        }
+        self.target = Some((track, pos));
+    }
+
+    fn menu(&mut self, env: Env, item: i32, p: &mut Player) {
+        if item == menu::SIGN_OUT {
+            let _ = auth::delete_cookie();
+            fetch::forget_visitor();
+            self.loaded = None;
+            self.stack.clear();
+            toast(env, &text(env, string::SIGNED_OUT));
+            return self.open(env, Page::Tab(Tab::Home), true);
+        }
+        let Some((track, pos)) = self.target.take() else { return };
+        match item {
+            menu::PLAY_NEXT => p.insert_next(env, track),
+            menu::ADD => p.push(env, track),
+            menu::REMOVE => {
+                if p.queue.get(pos).is_some_and(|t| t.id == track.id) {
+                    p.remove(env, pos);
+                }
+            }
+            _ => {
+                self.save(env, track);
+                self.render_now(env, p);
+            }
+        }
+    }
+
+    /// Toggle the offline copy.
+    fn save(&mut self, env: Env, track: Track) {
+        if fetch::is_offline(&track.id) {
+            fetch::remove_offline(&track.id);
+            if self.page == Some(Page::Tab(Tab::Offline)) {
+                self.open(env, Page::Tab(Tab::Offline), true);
+            }
+            return;
+        }
+        toast(env, &text(env, string::SAVING));
+        thread::spawn(move || {
+            let r = fetch::save_offline(&track);
+            if let Err(e) = &r {
+                crate::jni::log(&format!("save: {e}"));
+            }
+            post(Ev::Saved(track.id, r.is_ok()));
+        });
+    }
+
+    fn hide_keyboard(&self, env: Env) {
+        let v = self.view(env, id::SEARCH);
+        if v.is_null() {
+            return;
+        }
+        let token = call!(env, v, "android/view/View.getWindowToken()Landroid/os/IBinder;").obj();
+        call!(
+            env,
+            system_service(env, "input_method"),
+            "android/view/inputmethod/InputMethodManager.hideSoftInputFromWindow(Landroid/os/IBinder;I)Z",
+            token,
+            0
+        );
+        call!(env, v, "android/view/View.clearFocus()V");
+    }
+
+    // ---- Now playing ----
+
+    fn set_now(&mut self, env: Env, open: bool) {
+        self.now_open = open;
+        let now = self.view(env, id::NOW);
+        let height = call!(env, self.view(env, id::ROOT), "android/view/View.getHeight()I").int() as f32;
+        if open {
+            call!(env, now, "android/view/View.setTranslationY(F)V", height);
+            show(env, now, true);
+            self.hide_keyboard(env);
+        }
+        // Hide what is underneath from screen readers.
+        let hidden = if open { 4 } else { 0 };
+        call!(env, self.view(env, id::BROWSE), "android/view/View.setImportantForAccessibility(I)V", hidden);
+        let a = call!(env, now, "android/view/View.animate()Landroid/view/ViewPropertyAnimator;").obj();
+        call!(
+            env,
+            a,
+            "android/view/ViewPropertyAnimator.translationY(F)Landroid/view/ViewPropertyAnimator;",
+            if open { 0.0 } else { height }
+        );
+        call!(env, a, "android/view/ViewPropertyAnimator.setDuration(J)Landroid/view/ViewPropertyAnimator;", 240i64);
+        call!(
+            env,
+            a,
+            "android/view/ViewPropertyAnimator.setInterpolator(Landroid/animation/TimeInterpolator;)Landroid/view/ViewPropertyAnimator;",
+            new!(env, "android/view/animation/DecelerateInterpolator(F)V", 2.0f32)
+        );
+        call!(
+            env,
+            a,
+            "android/view/ViewPropertyAnimator.withEndAction(Ljava/lang/Runnable;)Landroid/view/ViewPropertyAnimator;",
+            runnable(Timer::Closed)
+        );
+    }
+
+    fn toggle_panel(&mut self, env: Env, panel: Panel, p: &mut Player) {
+        self.panel = if self.panel == panel { Panel::Art } else { panel };
+        self.render_panel(env, p);
+        if self.panel == Panel::Queue {
+            let v = self.view(env, id::PANEL);
+            call!(env, v, "android/widget/ListView.setSelection(I)V", (p.pos as i32 - 1).max(0));
+        }
+        self.tick(env, p);
+    }
+
+    fn lyric_lines(&self) -> &[innertube::LyricLine] {
+        match &self.lyrics {
+            Some((_, Some(d))) => &d.lines,
+            _ => &[],
+        }
+    }
+
+    fn render_panel(&mut self, env: Env, p: &mut Player) {
+        if self.act.is_none() {
+            return;
+        }
+        self.line = None;
+        let mut status = None;
+        let cells = match self.panel {
+            Panel::Art => Vec::new(),
+            Panel::Queue => p.queue.iter().map(track_cell).collect(),
+            Panel::Lyrics => {
+                let current = p.track().map(|t| t.id.clone());
+                if self.lyrics.as_ref().map(|l| &l.0) != current.as_ref() {
+                    self.lyrics = None;
+                    status = Some(string::LOADING);
+                    if let Some(t) = p.track().cloned() {
+                        load_lyrics(t);
+                    }
+                } else if self.lyric_lines().is_empty() {
+                    status = Some(string::NO_LYRICS);
+                }
+                self.lyric_lines().iter().map(|l| Cell::Line { text: l.text.clone(), on: false }).collect()
+            }
+        };
+        lock(&LISTS).cells[PANEL as usize] = cells;
+        self.notify(env, PANEL);
+        if self.panel == Panel::Lyrics {
+            call!(env, self.view(env, id::PANEL), "android/widget/ListView.setSelection(I)V", 0);
+        }
+        show(env, self.view(env, id::PANEL), self.panel != Panel::Art);
+        show(env, self.view(env, id::NOW_ART), self.panel == Panel::Art);
+        let v = self.view(env, id::PANEL_STATUS);
+        show(env, v, status.is_some());
+        if let Some(s) = status {
+            set_text(env, v, &text(env, s));
+        }
+        lit(env, self.view(env, id::NOW_LYRICS), self.panel == Panel::Lyrics);
+        lit(env, self.view(env, id::NOW_QUEUE), self.panel == Panel::Queue);
+    }
+
+    /// Song, queue or play state changed.
+    pub fn player_changed(&mut self, env: Env, p: &mut Player) {
+        if self.act.is_none() || !self.visible {
+            return;
+        }
+        let id = p.track().map_or(String::new(), |t| t.id.clone());
+        let new_song = std::mem::replace(&mut lock(&LISTS).playing, id.clone()) != id;
+        if new_song {
+            self.notify(env, MAIN);
+        }
+        self.render_now(env, p);
+        let stale_lyrics = self.lyrics.as_ref().is_some_and(|l| l.0 != id);
+        if self.panel == Panel::Queue || (self.panel == Panel::Lyrics && (new_song || stale_lyrics)) {
+            self.render_panel(env, p);
+        }
+        self.tick(env, p);
+    }
+
+    fn render_now(&mut self, env: Env, p: &Player) {
+        let Some(t) = p.track() else { return };
+        if self.act.is_none() {
+            return;
+        }
+        show(env, self.view(env, id::MINI), true);
+        for (title, sub, art_view, px) in [
+            (id::MINI_TITLE, id::MINI_SUB, id::MINI_ART, ROW_PX),
+            (id::NOW_TITLE, id::NOW_SUB, id::NOW_ART, HERO_PX),
+        ] {
+            set_text(env, self.view(env, title), &t.title);
+            set_text(env, self.view(env, sub), &t.artist);
+            set_art(env, self.view(env, art_view), &art::url(&t.id, t.thumb_url.as_deref(), px));
+        }
+        let (icon, label) =
+            if p.want { (drawable::IC_PAUSE, string::PAUSE) } else { (drawable::IC_PLAY, string::PLAY) };
+        set_icon(env, self.view(env, id::MINI_PLAY), icon, label);
+        set_icon(env, self.view(env, id::PLAY), icon, label);
+        lit(env, self.view(env, id::SHUFFLE), p.shuffled());
+        let repeat = self.view(env, id::REPEAT);
+        let one = p.repeat == Repeat::One;
+        set_icon(env, repeat, if one { drawable::IC_REPEAT_ONE } else { drawable::IC_REPEAT }, string::REPEAT);
+        lit(env, repeat, p.repeat != Repeat::Off);
+        let saved = fetch::is_offline(&t.id);
+        let (icon, label) =
+            if saved { (drawable::IC_SAVED, string::UNSAVE) } else { (drawable::IC_SAVE, string::SAVE) };
+        let v = self.view(env, id::NOW_SAVE);
+        set_icon(env, v, icon, label);
+        lit(env, v, saved);
+        let dur = p.duration(env);
+        for bar in [id::SEEK, id::MINI_BAR] {
+            call!(env, self.view(env, bar), "android/widget/ProgressBar.setMax(I)V", dur.max(1) as i32);
+        }
+        set_text(env, self.view(env, id::TIME_END), &clock(dur));
+    }
+
+    /// Update the position and sleep until the next second or lyric line, whichever is first.
+    /// Never scheduled while paused or off screen.
+    fn tick(&mut self, env: Env, p: &Player) {
+        cancel(Timer::Tick);
+        if !self.visible || self.act.is_none() || p.track().is_none() {
+            return;
+        }
+        let pos = p.position(env);
+        let mut wait = 1000 - pos.rem_euclid(1000) + 5;
+        if self.now_open {
+            if !self.dragging {
+                call!(env, self.view(env, id::SEEK), "android/widget/ProgressBar.setProgress(I)V", pos as i32);
+                set_text(env, self.view(env, id::TIME_NOW), &clock(pos));
+            }
+            if self.panel == Panel::Lyrics {
+                if let Some(next) = self.highlight(env, pos + LYRIC_LEAD_MS) {
+                    wait = wait.min(next - pos - LYRIC_LEAD_MS).max(20);
+                }
+            }
+        } else {
+            call!(env, self.view(env, id::MINI_BAR), "android/widget/ProgressBar.setProgress(I)V", pos as i32);
+        }
+        if p.is_sounding() {
+            later(Timer::Tick, wait);
+        }
+    }
+
+    /// Mark the line sung at `at` and return when the following one starts.
+    fn highlight(&mut self, env: Env, at: i64) -> Option<i64> {
+        let Some((_, Some(data))) = &self.lyrics else { return None };
+        if !data.synced {
+            return None;
+        }
+        let time = |l: &innertube::LyricLine| l.time_ms.unwrap_or(0) as i64;
+        let after = data.lines.partition_point(|l| time(l) <= at);
+        let next = data.lines.get(after).map(time);
+        let line = after.checked_sub(1);
+        if line != self.line {
+            self.line = line;
+            for (i, c) in lock(&LISTS).cells[PANEL as usize].iter_mut().enumerate() {
+                if let Cell::Line { on, .. } = c {
+                    *on = Some(i) == line;
+                }
+            }
+            self.notify(env, PANEL);
+            if let Some(l) = line {
+                let v = self.view(env, id::PANEL);
+                let third = call!(env, v, "android/view/View.getHeight()I").int() / 3;
+                call!(
+                    env,
+                    v,
+                    "android/widget/AbsListView.smoothScrollToPositionFromTop(III)V",
+                    l as i32,
+                    third,
+                    250
+                );
+            }
+        }
+        next
+    }
+
+    fn art_arrived(&mut self, env: Env, url: &str, p: &mut Player) {
+        let hero = p.track().is_some_and(|t| art::url(&t.id, t.thumb_url.as_deref(), HERO_PX) == url);
+        if hero {
+            p.publish(env);
+        }
+        if !self.visible || self.act.is_none() {
+            return;
+        }
+        let Some(bmp) = art::get(url) else { return };
+        // The same cover can be in several rows, so walk each list instead of stopping at a match.
+        let tag = env.str(url);
+        let fill = |v: Obj| {
+            let t = call!(env, v, "android/view/View.getTag()Ljava/lang/Object;").obj();
+            if !t.is_null() && call!(env, tag, "java/lang/Object.equals(Ljava/lang/Object;)Z", t).bool() {
+                call!(env, v, "android/widget/ImageView.setImageBitmap(Landroid/graphics/Bitmap;)V", &*bmp);
+            }
+        };
+        fill(self.view(env, id::MINI_ART));
+        fill(self.view(env, id::NOW_ART));
+        for list in [id::LIST, id::PANEL] {
+            let v = self.view(env, list);
+            for i in 0..call!(env, v, "android/view/ViewGroup.getChildCount()I").int() {
+                env.frame(|| {
+                    let row = call!(env, v, "android/view/ViewGroup.getChildAt(I)Landroid/view/View;", i).obj();
+                    let a = find(env, row, id::ROW_ART);
+                    if !a.is_null() {
+                        fill(a);
+                    }
+                });
+            }
+        }
+    }
+
+    // ---- Sign in ----
+    //
+    // Google offers no other way to sign in on a phone, so the system WebView is created for this
+    // one page and destroyed as soon as the session cookie exists.
+
+    fn open_web(&mut self, env: Env) {
+        let Some(act) = &self.act else { return };
+        let _ = env.error();
+        let w = new!(env, "android/webkit/WebView(Landroid/content/Context;)V", act);
+        if w.is_null() || env.error().is_some() {
+            return toast(env, &text(env, string::LOAD_FAILED));
+        }
+        let s = call!(env, w, "android/webkit/WebView.getSettings()Landroid/webkit/WebSettings;").obj();
+        call!(env, s, "android/webkit/WebSettings.setJavaScriptEnabled(Z)V", true);
+        call!(env, s, "android/webkit/WebSettings.setDomStorageEnabled(Z)V", true);
+        call!(env, s, "android/webkit/WebSettings.setAllowFileAccess(Z)V", false);
+        call!(env, s, "android/webkit/WebSettings.setAllowContentAccess(Z)V", false);
+        call!(
+            env,
+            w,
+            "android/webkit/WebView.setWebViewClient(Landroid/webkit/WebViewClient;)V",
+            env.own("Web", 0)
+        );
+        let holder = self.view(env, id::WEB);
+        call!(env, holder, "android/view/ViewGroup.addView(Landroid/view/View;)V", w);
+        show(env, holder, true);
+        call!(env, w, "android/webkit/WebView.loadUrl(Ljava/lang/String;)V", env.str(LOGIN_URL));
+        self.web = Some(env.global(w));
+    }
+
+    fn close_web(&mut self, env: Env) {
+        let Some(w) = self.web.take() else { return };
+        let holder = self.view(env, id::WEB);
+        call!(env, holder, "android/view/ViewGroup.removeAllViews()V");
+        show(env, holder, false);
+        call!(env, &w, "android/webkit/WebView.destroy()V");
+        // The session now lives only in our own private file.
+        let none: Obj = std::ptr::null_mut();
+        call!(
+            env,
+            cookies(env),
+            "android/webkit/CookieManager.removeAllCookies(Landroid/webkit/ValueCallback;)V",
+            none
+        );
+        let storage = call_static!(env, "android/webkit/WebStorage.getInstance()Landroid/webkit/WebStorage;");
+        call!(env, storage.obj(), "android/webkit/WebStorage.deleteAllData()V");
+    }
+
+    fn web_page(&mut self, env: Env, url: &str) {
+        if self.web.is_none() || !url.starts_with("https://music.youtube.com/") {
+            return;
+        }
+        let c = call!(
+            env,
+            cookies(env),
+            "android/webkit/CookieManager.getCookie(Ljava/lang/String;)Ljava/lang/String;",
+            env.str(innertube::ORIGIN_YTM)
+        );
+        if auth::save_cookie(&env.string(c.obj())).is_err() {
+            return; // Not signed in yet.
+        }
+        self.close_web(env);
+        fetch::forget_visitor();
+        self.loaded = None;
+        if let Some(page) = self.page.clone() {
+            self.open(env, page, true);
+        }
+        thread::spawn(|| {
+            let cookie = innertube::load_cookie_header();
+            let visitor = fetch::visitor(cookie.as_deref());
+            let web = CLIENTS[3];
+            let (status, _) = auth::check_auth_status(
+                &innertube::make_agent(),
+                cookie.as_deref(),
+                visitor.as_deref(),
+                web.user_agent,
+                web.client_id,
+                web.version,
+            );
+            post(Ev::Auth(status));
+        });
+    }
+}
+
+fn cookies(env: Env) -> Obj {
+    call_static!(env, "android/webkit/CookieManager.getInstance()Landroid/webkit/CookieManager;").obj()
+}
+
+fn load_lyrics(track: Track) {
+    thread::spawn(move || {
+        let cookie = innertube::load_cookie_header();
+        let visitor = fetch::visitor(cookie.as_deref());
+        let data =
+            innertube::fetch_lyrics_data(&innertube::make_agent(), &track, visitor.as_deref(), cookie.as_deref());
+        post(Ev::Lyrics(track.id, data));
+    });
+}
