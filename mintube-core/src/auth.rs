@@ -4,6 +4,7 @@ use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicI64, Ordering};
 
+use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use sha1::{Digest, Sha1};
 
@@ -12,9 +13,43 @@ use crate::innertube::{now_unix_i64, ORIGIN_YTM};
 pub const MAX_COOKIE_BYTES: usize = 64 * 1024;
 const ROTATE_URL: &str = "https://accounts.google.com/RotateCookies";
 const ACCOUNT_MENU_URL: &str = "https://music.youtube.com/youtubei/v1/account/account_menu?prettyPrint=false";
+const ACCOUNTS_LIST_URL: &str = "https://music.youtube.com/youtubei/v1/account/accounts_list?prettyPrint=false";
 pub const ROTATE_MIN_INTERVAL_SECS: i64 = 600; // 10 min minimum between RotateCookies calls
 
 static LAST_ROTATE_UNIX: AtomicI64 = AtomicI64::new(0);
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct AccountProfile {
+    pub name: String,
+    pub byline: String,
+    pub handle: String,
+    pub page_id: Option<String>,
+    pub authuser: String,
+    pub is_selected: bool,
+}
+
+fn default_authuser() -> String {
+    "0".to_owned()
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SelectedProfile {
+    pub page_id: Option<String>,
+    #[serde(default = "default_authuser")]
+    pub authuser: String,
+    #[serde(default)]
+    pub name: Option<String>,
+}
+
+impl Default for SelectedProfile {
+    fn default() -> Self {
+        Self {
+            page_id: None,
+            authuser: default_authuser(),
+            name: None,
+        }
+    }
+}
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum AuthStatus {
@@ -270,7 +305,86 @@ pub fn delete_cookie() -> Result<(bool, String), String> {
     } else {
         false
     };
+    let _ = clear_selected_profile();
     Ok((existed, path.to_string_lossy().into_owned()))
+}
+
+pub fn profile_file_path() -> Option<PathBuf> {
+    Some(config_dir()?.join("profile.json"))
+}
+
+fn sanitize_numeric_id(raw: &str, max_len: usize) -> Option<String> {
+    let t = raw.trim();
+    if t.is_empty() || t.len() > max_len || !t.bytes().all(|b| b.is_ascii_digit()) {
+        return None;
+    }
+    Some(t.to_owned())
+}
+
+pub fn load_selected_profile() -> SelectedProfile {
+    let Some(path) = profile_file_path() else {
+        return SelectedProfile::default();
+    };
+    if is_symlink(&path) {
+        return SelectedProfile::default();
+    }
+    let Ok(meta) = fs::metadata(&path) else {
+        return SelectedProfile::default();
+    };
+    if !meta.is_file() || meta.len() == 0 || meta.len() > 8192 {
+        return SelectedProfile::default();
+    }
+    let Ok(text) = fs::read_to_string(&path) else {
+        return SelectedProfile::default();
+    };
+    let Ok(mut p) = serde_json::from_str::<SelectedProfile>(&text) else {
+        return SelectedProfile::default();
+    };
+    p.page_id = p.page_id.as_deref().and_then(|s| sanitize_numeric_id(s, 64));
+    p.authuser = sanitize_numeric_id(&p.authuser, 4).unwrap_or_else(default_authuser);
+    p
+}
+
+pub fn save_selected_profile(profile: &SelectedProfile) -> Result<String, String> {
+    let path = profile_file_path().ok_or_else(|| "Could not determine profile.json path.".to_owned())?;
+    let clean = SelectedProfile {
+        page_id: profile.page_id.as_deref().and_then(|s| sanitize_numeric_id(s, 64)),
+        authuser: sanitize_numeric_id(&profile.authuser, 4).unwrap_or_else(default_authuser),
+        name: profile.name.as_deref().map(str::trim).filter(|s| !s.is_empty()).map(str::to_owned),
+    };
+    let bytes = serde_json::to_vec_pretty(&clean).map_err(|e| format!("encode profile: {e}"))?;
+    write_file_atomic(&path, &bytes)?;
+    Ok(path.to_string_lossy().into_owned())
+}
+
+pub fn clear_selected_profile() -> Result<(), String> {
+    let Some(path) = profile_file_path() else {
+        return Ok(());
+    };
+    if !is_allowed_path(&path) || is_symlink(&path) {
+        return Ok(());
+    }
+    if path.exists() {
+        fs::remove_file(&path).map_err(|e| format!("Failed to remove profile.json: {e}"))?;
+    }
+    Ok(())
+}
+
+pub fn profile_headers(profile: &SelectedProfile) -> (String, Option<String>) {
+    let au = sanitize_numeric_id(&profile.authuser, 4).unwrap_or_else(default_authuser);
+    let pid = profile.page_id.as_deref().and_then(|s| sanitize_numeric_id(s, 64));
+    (au, pid)
+}
+
+pub fn apply_profile_context(context: &mut Value, profile: &SelectedProfile) {
+    if let Some(pid) = profile.page_id.as_deref().and_then(|s| sanitize_numeric_id(s, 64)) {
+        if let Some(obj) = context.as_object_mut() {
+            let user = obj.entry("user").or_insert_with(|| json!({}));
+            if let Some(uobj) = user.as_object_mut() {
+                uobj.insert("onBehalfOfUser".to_owned(), json!(pid));
+            }
+        }
+    }
 }
 
 pub fn get_cookie_value<'a>(cookie_header: &'a str, name: &str) -> Option<&'a str> {
@@ -587,6 +701,7 @@ pub fn check_auth_status(
     let Some(cookie_hdr) = cookie else {
         return (AuthStatus::Guest, None);
     };
+    let profile = load_selected_profile();
     let mut client_json = json!({
         "clientName": "WEB_REMIX",
         "clientVersion": client_version,
@@ -596,7 +711,9 @@ pub fn check_auth_status(
     if let Some(vd) = visitor_data {
         client_json["visitorData"] = json!(vd);
     }
-    let body = json!({ "context": { "client": client_json } });
+    let mut context = json!({ "client": client_json });
+    apply_profile_context(&mut context, &profile);
+    let body = json!({ "context": context });
     let mut req = agent
         .post(ACCOUNT_MENU_URL)
         .set("User-Agent", user_agent)
@@ -605,9 +722,13 @@ pub fn check_auth_status(
         .set("Origin", ORIGIN_YTM)
         .set("X-Origin", ORIGIN_YTM)
         .set("Referer", "https://music.youtube.com/")
-        .set("X-Goog-AuthUser", "0")
         .set("Content-Type", "application/json")
         .set("Cookie", cookie_hdr);
+    let (au, pid) = profile_headers(&profile);
+    req = req.set("X-Goog-AuthUser", &au);
+    if let Some(ref p) = pid {
+        req = req.set("X-Goog-PageId", p);
+    }
     if let Some(auth) = build_auth_header(cookie_hdr, ORIGIN_YTM, now_unix_i64().max(0) as u64) {
         req = req.set("Authorization", &auth);
     }
@@ -640,6 +761,173 @@ pub fn check_auth_status(
         Ok(val) => (parse_account_menu_status(&val), rotated),
         Err(e) => (AuthStatus::Expired { reason: e }, rotated),
     }
+}
+
+fn extract_text_field(v: Option<&Value>) -> String {
+    let Some(v) = v else {
+        return String::new();
+    };
+    if let Some(s) = v.get("simpleText").and_then(Value::as_str) {
+        return s.trim().to_owned();
+    }
+    if let Some(runs) = v.get("runs").and_then(Value::as_array) {
+        let mut out = String::new();
+        for r in runs {
+            if let Some(t) = r.get("text").and_then(Value::as_str) {
+                out.push_str(t);
+            }
+        }
+        return out.trim().to_owned();
+    }
+    String::new()
+}
+
+fn collect_account_items(v: &Value, default_authuser: &str, out: &mut Vec<AccountProfile>) {
+    match v {
+        Value::Object(map) => {
+            if let Some(item) = map.get("accountItemRenderer") {
+                let name = extract_text_field(item.get("accountName"));
+                if !name.is_empty() {
+                    let byline = extract_text_field(item.get("accountByline"));
+                    let handle = extract_text_field(item.get("channelHandle"));
+                    let is_selected = item.get("isSelected").and_then(Value::as_bool).unwrap_or(false);
+
+                    let mut page_id: Option<String> = None;
+                    let mut authuser = default_authuser.to_owned();
+
+                    if let Some(tokens) = item
+                        .pointer("/serviceEndpoint/selectActiveIdentityEndpoint/supportedTokens")
+                        .and_then(Value::as_array)
+                    {
+                        for tok in tokens {
+                            if page_id.is_none() {
+                                if let Some(pid) = tok
+                                    .pointer("/pageIdToken/pageId")
+                                    .and_then(Value::as_str)
+                                    .and_then(|s| sanitize_numeric_id(s, 64))
+                                {
+                                    page_id = Some(pid);
+                                }
+                            }
+                            if let Some(au) = tok.pointer("/accountSigninInfo/authuser") {
+                                if let Some(s) = au.as_str().and_then(|s| sanitize_numeric_id(s, 4)) {
+                                    authuser = s;
+                                } else if let Some(n) = au.as_u64() {
+                                    authuser = n.to_string();
+                                }
+                            }
+                            if page_id.is_none() {
+                                if let Some(ds) = tok
+                                    .pointer("/datasyncIdToken/datasyncIdToken")
+                                    .and_then(Value::as_str)
+                                {
+                                    // Brand accounts look like "<brandPageId>||<gaiaId>"; primary accounts look like "<gaiaId>||"
+                                    if let Some((left, right)) = ds.split_once("||") {
+                                        if !right.is_empty() {
+                                            if let Some(pid) = sanitize_numeric_id(left, 64) {
+                                                page_id = Some(pid);
+                                            }
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+
+                    let dup = out
+                        .iter()
+                        .any(|p| p.page_id == page_id && p.authuser == authuser && p.name == name);
+                    if !dup {
+                        out.push(AccountProfile {
+                            name,
+                            byline,
+                            handle,
+                            page_id,
+                            authuser,
+                            is_selected,
+                        });
+                    }
+                }
+                return;
+            }
+            for child in map.values() {
+                collect_account_items(child, default_authuser, out);
+            }
+        }
+        Value::Array(arr) => {
+            for child in arr {
+                collect_account_items(child, default_authuser, out);
+            }
+        }
+        _ => {}
+    }
+}
+
+pub fn parse_account_profiles(json: &Value, default_authuser: &str) -> Vec<AccountProfile> {
+    let mut out = Vec::new();
+    collect_account_items(json, default_authuser, &mut out);
+    out
+}
+
+/// Fetch all YouTube Music profiles / Brand Accounts available on the signed-in Google session.
+pub fn fetch_account_profiles(
+    agent: &crate::http::Client,
+    cookie: &str,
+    visitor_data: Option<&str>,
+    user_agent: &str,
+    client_id: &str,
+    client_version: &str,
+) -> Result<Vec<AccountProfile>, String> {
+    let selected = load_selected_profile();
+    let mut client_json = json!({
+        "clientName": "WEB_REMIX",
+        "clientVersion": client_version,
+        "hl": "en",
+        "gl": "US",
+    });
+    if let Some(vd) = visitor_data {
+        client_json["visitorData"] = json!(vd);
+    }
+    let mut context = json!({ "client": client_json });
+    apply_profile_context(&mut context, &selected);
+    let body = json!({
+        "context": context,
+        "callCircumstance": "SWITCHING_USERS",
+    });
+    let mut req = agent
+        .post(ACCOUNTS_LIST_URL)
+        .set("User-Agent", user_agent)
+        .set("X-YouTube-Client-Name", client_id)
+        .set("X-YouTube-Client-Version", client_version)
+        .set("Origin", ORIGIN_YTM)
+        .set("X-Origin", ORIGIN_YTM)
+        .set("Referer", "https://music.youtube.com/")
+        .set("Content-Type", "application/json")
+        .set("Cookie", cookie);
+    let (au, pid) = profile_headers(&selected);
+    req = req.set("X-Goog-AuthUser", &au);
+    if let Some(ref p) = pid {
+        req = req.set("X-Goog-PageId", p);
+    }
+    if let Some(auth) = build_auth_header(cookie, ORIGIN_YTM, now_unix_i64().max(0) as u64) {
+        req = req.set("Authorization", &auth);
+    }
+    let resp = req
+        .send_json(body)
+        .map_err(|e| format!("accounts_list failed: {e}"))?;
+    let _ = persist_set_cookies(cookie, &resp.set_cookies());
+    let status = resp.status();
+    if status >= 400 {
+        return Err(format!("accounts_list HTTP {status}"));
+    }
+    let val = resp.into_json::<Value>()?;
+    let mut profiles = parse_account_profiles(&val, &selected.authuser);
+    for p in &mut profiles {
+        if selected.page_id.is_some() {
+            p.is_selected = p.page_id == selected.page_id && p.authuser == selected.authuser;
+        }
+    }
+    Ok(profiles)
 }
 
 #[cfg(test)]
@@ -751,5 +1039,94 @@ mod tests {
             parse_account_menu_status(&guest_json),
             AuthStatus::Expired { .. }
         ));
+    }
+
+    #[test]
+    fn parses_multiple_profiles_and_brand_accounts() {
+        let accounts_json = json!({
+            "actions": [{
+                "getMultiPageMenuAction": {
+                    "menu": {
+                        "multiPageMenuRenderer": {
+                            "sections": [{
+                                "accountSectionListRenderer": {
+                                    "contents": [{
+                                        "accountItemSectionRenderer": {
+                                            "contents": [
+                                                {
+                                                    "accountItemRenderer": {
+                                                        "accountName": { "simpleText": "Personal" },
+                                                        "accountByline": { "simpleText": "No subscribers" },
+                                                        "isSelected": true,
+                                                        "serviceEndpoint": {
+                                                            "selectActiveIdentityEndpoint": {
+                                                                "supportedTokens": [
+                                                                    { "datasyncIdToken": { "datasyncIdToken": "111222333444||" } }
+                                                                ]
+                                                            }
+                                                        }
+                                                    }
+                                                },
+                                                {
+                                                    "accountItemRenderer": {
+                                                        "accountName": { "runs": [{ "text": "Gaming Channel" }] },
+                                                        "channelHandle": { "simpleText": "@gaming" },
+                                                        "isSelected": false,
+                                                        "serviceEndpoint": {
+                                                            "selectActiveIdentityEndpoint": {
+                                                                "supportedTokens": [
+                                                                    { "pageIdToken": { "pageId": "101234567890123456789" } }
+                                                                ]
+                                                            }
+                                                        }
+                                                    }
+                                                },
+                                                {
+                                                    "accountItemRenderer": {
+                                                        "accountName": { "simpleText": "Real Music" },
+                                                        "channelHandle": { "simpleText": "@realmusic" },
+                                                        "accountByline": { "simpleText": "42 playlists" },
+                                                        "isSelected": false,
+                                                        "serviceEndpoint": {
+                                                            "selectActiveIdentityEndpoint": {
+                                                                "supportedTokens": [
+                                                                    { "datasyncIdToken": { "datasyncIdToken": "109876543210987654321||111222333444" } }
+                                                                ]
+                                                            }
+                                                        }
+                                                    }
+                                                }
+                                            ]
+                                        }
+                                    }]
+                                }
+                            }]
+                        }
+                    }
+                }
+            }]
+        });
+        let profiles = parse_account_profiles(&accounts_json, "0");
+        assert_eq!(profiles.len(), 3);
+        assert_eq!(profiles[0].name, "Personal");
+        assert_eq!(profiles[0].page_id, None);
+        assert!(profiles[0].is_selected);
+        assert_eq!(profiles[1].name, "Gaming Channel");
+        assert_eq!(profiles[1].page_id.as_deref(), Some("101234567890123456789"));
+        assert_eq!(profiles[2].name, "Real Music");
+        assert_eq!(profiles[2].handle, "@realmusic");
+        assert_eq!(profiles[2].page_id.as_deref(), Some("109876543210987654321"));
+
+        let mut ctx = json!({ "client": { "clientName": "WEB_REMIX" } });
+        let sel = SelectedProfile {
+            page_id: profiles[2].page_id.clone(),
+            authuser: "0".to_owned(),
+            name: Some(profiles[2].name.clone()),
+        };
+        apply_profile_context(&mut ctx, &sel);
+        assert_eq!(
+            ctx.pointer("/user/onBehalfOfUser").and_then(Value::as_str),
+            Some("109876543210987654321")
+        );
     }
 }
