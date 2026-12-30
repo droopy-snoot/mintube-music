@@ -256,8 +256,104 @@ fn main() {
             }
             print_auth_status(&status);
         }
+        Some("accounts") => {
+            let Some(cookie) = load_cookie_header() else {
+                println!("Guest (no cookies.txt found). Run: mintube-core login");
+                return;
+            };
+            let agent = make_agent();
+            let mut cache = load_cache();
+            ensure_visitor_data(&agent, &mut cache, Some(&cookie));
+            match auth::fetch_account_profiles(
+                &agent,
+                &cookie,
+                cache.visitor_data.as_deref(),
+                CLIENTS[3].user_agent,
+                CLIENTS[3].client_id,
+                CLIENTS[3].version,
+            ) {
+                Ok(profiles) if profiles.is_empty() => {
+                    println!("No profiles returned by YouTube Music.");
+                }
+                Ok(profiles) => {
+                    for (i, p) in profiles.iter().enumerate() {
+                        let mark = if p.is_selected { "*" } else { " " };
+                        let handle = if p.handle.is_empty() { "" } else { &p.handle };
+                        let pid = p.page_id.as_deref().unwrap_or("default");
+                        println!("{mark} {}. {} {} [page_id={pid}]", i + 1, p.name, handle);
+                    }
+                }
+                Err(e) => {
+                    eprintln!("mintube-core: {e}");
+                    std::process::exit(1);
+                }
+            }
+        }
+        Some("switch-account") => {
+            let Some(target) = args.get(1) else {
+                eprintln!("usage: mintube-core switch-account <index|page_id|default>");
+                std::process::exit(1);
+            };
+            let Some(cookie) = load_cookie_header() else {
+                eprintln!("Not signed in. Run: mintube-core login");
+                std::process::exit(1);
+            };
+            let agent = make_agent();
+            let mut cache = load_cache();
+            ensure_visitor_data(&agent, &mut cache, Some(&cookie));
+            let selected = if target.eq_ignore_ascii_case("default") {
+                auth::SelectedProfile::default()
+            } else if let Ok(idx) = target.parse::<usize>() {
+                if idx == 0 {
+                    eprintln!("Profile index starts at 1 (run: mintube-core accounts).");
+                    std::process::exit(1);
+                }
+                let profiles = match auth::fetch_account_profiles(
+                    &agent,
+                    &cookie,
+                    cache.visitor_data.as_deref(),
+                    CLIENTS[3].user_agent,
+                    CLIENTS[3].client_id,
+                    CLIENTS[3].version,
+                ) {
+                    Ok(p) => p,
+                    Err(e) => {
+                        eprintln!("mintube-core: {e}");
+                        std::process::exit(1);
+                    }
+                };
+                let Some(prof) = profiles.get(idx - 1) else {
+                    eprintln!("Profile #{idx} not found (only {} available).", profiles.len());
+                    std::process::exit(1);
+                };
+                auth::SelectedProfile {
+                    page_id: prof.page_id.clone(),
+                    authuser: prof.authuser.clone(),
+                    name: Some(prof.name.clone()),
+                }
+            } else {
+                auth::SelectedProfile {
+                    page_id: Some(target.clone()),
+                    authuser: "0".to_owned(),
+                    name: None,
+                }
+            };
+            if let Err(e) = auth::save_selected_profile(&selected) {
+                eprintln!("mintube-core: {e}");
+                std::process::exit(1);
+            }
+            let (status, _) = auth::check_auth_status(
+                &agent,
+                Some(&cookie),
+                cache.visitor_data.as_deref(),
+                CLIENTS[3].user_agent,
+                CLIENTS[3].client_id,
+                CLIENTS[3].version,
+            );
+            print_auth_status(&status);
+        }
         _ => {
-            eprintln!("usage: mintube-core [tui | bench [query] | resolve <id> | play <id> | login [--manual] | logout | refresh | auth-status]");
+            eprintln!("usage: mintube-core [tui | bench [query] | resolve <id> | play <id> | login [--manual] | logout | refresh | auth-status | accounts | switch-account <index|page_id|default>]");
             std::process::exit(1);
         }
     }

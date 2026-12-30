@@ -139,6 +139,118 @@ pub struct CachedUrl {
     pub mime: String,
     pub content_length: Option<u64>,
     pub expire_unix: i64,
+    #[serde(default)]
+    pub hls_url: Option<String>,
+    #[serde(default)]
+    pub duration_secs: Option<u64>,
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub struct HlsSegment {
+    pub url: String,
+    pub duration_secs: f64,
+}
+
+pub fn strip_id3v2(data: &[u8]) -> &[u8] {
+    if data.len() >= 10 && &data[..3] == b"ID3" {
+        let size = ((data[6] as usize & 0x7f) << 21)
+            | ((data[7] as usize & 0x7f) << 14)
+            | ((data[8] as usize & 0x7f) << 7)
+            | (data[9] as usize & 0x7f);
+        let total = 10 + size;
+        if total < data.len() {
+            return &data[total..];
+        }
+    }
+    data
+}
+
+fn extract_m3u8_attr<'a>(line: &'a str, key: &str) -> Option<&'a str> {
+    let needle = format!("{key}=\"");
+    let start = line.find(&needle)? + needle.len();
+    let rest = &line[start..];
+    let end = rest.find('"')?;
+    Some(&rest[..end])
+}
+
+/// Pick the highest-quality audio-only HLS sub-playlist from a master m3u8 manifest.
+/// Prefers itag 234 (128 kbps AAC-LC) over 233 (48 kbps HE-AAC).
+pub fn pick_best_hls_audio_playlist(master_m3u8: &str) -> Option<(i64, String)> {
+    let mut best: Option<(i32, i64, String)> = None;
+    for line in master_m3u8.lines() {
+        let trimmed = line.trim();
+        if !trimmed.starts_with("#EXT-X-MEDIA:") || !trimmed.contains("TYPE=AUDIO") {
+            continue;
+        }
+        let Some(uri) = extract_m3u8_attr(trimmed, "URI") else {
+            continue;
+        };
+        if !uri.starts_with("https://") {
+            continue;
+        }
+        let group = extract_m3u8_attr(trimmed, "GROUP-ID").unwrap_or("");
+        let itag = group.parse::<i64>().unwrap_or(0);
+        let is_default = trimmed.contains("DEFAULT=YES");
+        let score = match itag {
+            234 => 1000,
+            233 => 500,
+            n if n > 0 => 600 + (n as i32).min(300),
+            _ => 400,
+        } + if is_default { 10 } else { 0 };
+        if best.as_ref().map(|b| score > b.0).unwrap_or(true) {
+            best = Some((score, if itag > 0 { itag } else { 234 }, uri.to_owned()));
+        }
+    }
+    best.map(|(_, itag, uri)| (itag, uri))
+}
+
+/// Parse `#EXTINF` durations and HTTPS segment URLs from an HLS media playlist.
+pub fn parse_hls_segments(playlist_m3u8: &str) -> Vec<HlsSegment> {
+    let mut out = Vec::new();
+    let mut pending_dur = 7.0_f64;
+    for raw in playlist_m3u8.lines() {
+        let line = raw.trim();
+        if line.is_empty() {
+            continue;
+        }
+        if let Some(rest) = line.strip_prefix("#EXTINF:") {
+            let num = rest.split(',').next().unwrap_or("").trim();
+            if let Ok(d) = num.parse::<f64>() {
+                if d.is_finite() && d > 0.0 {
+                    pending_dur = d;
+                }
+            }
+        } else if !line.starts_with('#') && line.starts_with("https://") {
+            out.push(HlsSegment {
+                url: line.to_owned(),
+                duration_secs: pending_dur,
+            });
+            pending_dur = 7.0;
+        }
+    }
+    out
+}
+
+pub fn fetch_hls_segments(
+    agent: &crate::http::Client,
+    playlist_url: &str,
+    user_agent: &str,
+) -> Result<Vec<HlsSegment>, String> {
+    let resp = agent
+        .get(playlist_url)
+        .set("User-Agent", user_agent)
+        .call()
+        .map_err(|e| format!("HLS playlist failed: {e}"))?;
+    let status = resp.status();
+    if status >= 400 {
+        return Err(format!("HLS playlist HTTP {status}"));
+    }
+    let text = resp.into_string()?;
+    let segs = parse_hls_segments(&text);
+    if segs.is_empty() {
+        return Err("HLS playlist had no segments".to_owned());
+    }
+    Ok(segs)
 }
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
@@ -299,10 +411,20 @@ pub fn now_unix_i64() -> i64 {
 }
 
 pub fn parse_expire_param(url: &str) -> Option<i64> {
-    url.split_once('?')?
-        .1
-        .split('&')
-        .find_map(|pair| pair.strip_prefix("expire=")?.parse::<i64>().ok())
+    if let Some((_, q)) = url.split_once('?') {
+        if let Some(exp) = q
+            .split('&')
+            .find_map(|pair| pair.strip_prefix("expire=")?.parse::<i64>().ok())
+        {
+            return Some(exp);
+        }
+    }
+    if let Some((_, rest)) = url.split_once("/expire/") {
+        if let Some(exp) = rest.split('/').next().and_then(|s| s.parse::<i64>().ok()) {
+            return Some(exp);
+        }
+    }
+    None
 }
 
 pub fn extract_visitor_data_from_html(html: &str) -> Option<String> {
@@ -421,9 +543,14 @@ pub fn probe_client(
 ) -> ProbeOutcome {
     let endpoint = if profile.use_ytm_host { PLAYER_URL_YTM } else { PLAYER_URL_YT };
     let origin = if profile.use_ytm_host { ORIGIN_YTM } else { ORIGIN_YT };
+    let mut context = build_client_json(profile, visitor_data);
+    let selected_profile = (profile.send_auth && cookie.is_some()).then(crate::auth::load_selected_profile);
+    if let Some(ref sp) = selected_profile {
+        crate::auth::apply_profile_context(&mut context, sp);
+    }
     let payload = json!({
         "videoId": video_id,
-        "context": build_client_json(profile, visitor_data),
+        "context": context,
         "contentCheckOk": true,
         "racyCheckOk": true,
     });
@@ -442,8 +569,16 @@ pub fn probe_client(
             req = req
                 .set("Cookie", c)
                 .set("X-Origin", origin)
-                .set("Referer", &format!("{origin}/"))
-                .set("X-Goog-AuthUser", "0");
+                .set("Referer", &format!("{origin}/"));
+            if let Some(ref sp) = selected_profile {
+                let (au, pid) = crate::auth::profile_headers(sp);
+                req = req.set("X-Goog-AuthUser", &au);
+                if let Some(ref p) = pid {
+                    req = req.set("X-Goog-PageId", p);
+                }
+            } else {
+                req = req.set("X-Goog-AuthUser", "0");
+            }
             if let Some(auth) = crate::auth::build_auth_header(c, origin, now_unix_i64().max(0) as u64) {
                 req = req.set("Authorization", &auth);
             }
@@ -497,7 +632,32 @@ pub fn probe_client(
         .unwrap_or("UNKNOWN")
         .to_owned();
 
-    let Some((itag, mime, content_len, url_opt)) = pick_best_pure_rust_audio(&resp_json) else {
+    let duration_secs = resp_json
+        .pointer("/videoDetails/lengthSeconds")
+        .and_then(Value::as_str)
+        .and_then(|s| s.parse::<u64>().ok());
+
+    // Resolve HLS audio-only playlist when available (bypasses YouTube's ~1 MiB 403 wall on
+    // adaptiveFormats direct URLs while delivering 128 kbps ADTS AAC across the full track).
+    let hls_audio: Option<(i64, String)> = resp_json
+        .pointer("/streamingData/hlsManifestUrl")
+        .and_then(Value::as_str)
+        .filter(|u| u.starts_with("https://"))
+        .and_then(|master_url| {
+            let r = agent
+                .get(master_url)
+                .set("User-Agent", profile.user_agent)
+                .call()
+                .ok()?;
+            if r.status() >= 400 {
+                return None;
+            }
+            let text = r.into_string().ok()?;
+            pick_best_hls_audio_playlist(&text)
+        });
+
+    let adaptive = pick_best_pure_rust_audio(&resp_json);
+    if hls_audio.is_none() && adaptive.is_none() {
         return ProbeOutcome {
             client: profile.key,
             status,
@@ -509,13 +669,20 @@ pub fn probe_client(
             range_ms: 0,
             cached: None,
         };
-    };
-    let Some(url) = url_opt else {
+    }
+
+    let (adaptive_itag, adaptive_mime, content_len, adaptive_url) = adaptive.unwrap_or((0, String::new(), None, None));
+    let (itag, mime, hls_url, url) = if let Some((h_itag, h_uri)) = hls_audio {
+        let fallback_url = adaptive_url.unwrap_or_else(|| h_uri.clone());
+        (h_itag, "audio/aac".to_owned(), Some(h_uri), fallback_url)
+    } else if let Some(u) = adaptive_url {
+        (adaptive_itag, adaptive_mime, None, u)
+    } else {
         return ProbeOutcome {
             client: profile.key,
             status,
             api_ms,
-            itag,
+            itag: adaptive_itag,
             has_url: false,
             http_code: 0,
             probe_bytes: 0,
@@ -526,41 +693,70 @@ pub fn probe_client(
 
     let (http_code, probe_bytes, range_ms) = if verify_range {
         let t1 = Instant::now();
-        let (code, got) = match agent
-            .get(&url)
-            .set("User-Agent", profile.user_agent)
-            .set("Range", &format!("bytes=0-{}", PROBE_BYTES - 1))
-            .call()
-        {
-            Ok(r) => {
-                let code = r.status();
-                let mut buf = vec![0u8; PROBE_BYTES];
-                let mut total = 0usize;
-                let mut reader = r.into_reader();
-                while total < PROBE_BYTES {
-                    match reader.read(&mut buf[total..]) {
-                        Ok(0) => break,
-                        Ok(n) => total += n,
-                        Err(_) => break,
+        let (code, got) = if let Some(ref h_uri) = hls_url {
+            match fetch_hls_segments(agent, h_uri, profile.user_agent)
+                .ok()
+                .and_then(|segs| segs.into_iter().next())
+            {
+                Some(seg0) => match agent
+                    .get(&seg0.url)
+                    .set("User-Agent", profile.user_agent)
+                    .call()
+                {
+                    Ok(r) => {
+                        let code = r.status();
+                        let mut buf = Vec::new();
+                        let _ = r.into_reader().take(64 * 1024).read_to_end(&mut buf);
+                        (code, buf.len())
                     }
-                }
-                (code, total)
+                    Err(_) => (0, 0),
+                },
+                None => (0, 0),
             }
-            Err(_) => (0, 0),
+        } else {
+            match agent
+                .get(&url)
+                .set("User-Agent", profile.user_agent)
+                .set("Range", &format!("bytes=0-{}", PROBE_BYTES - 1))
+                .call()
+            {
+                Ok(r) => {
+                    let code = r.status();
+                    let mut buf = vec![0u8; PROBE_BYTES];
+                    let mut total = 0usize;
+                    let mut reader = r.into_reader();
+                    while total < PROBE_BYTES {
+                        match reader.read(&mut buf[total..]) {
+                            Ok(0) => break,
+                            Ok(n) => total += n,
+                            Err(_) => break,
+                        }
+                    }
+                    (code, total)
+                }
+                Err(_) => (0, 0),
+            }
         };
         (code, got, t1.elapsed().as_millis())
     } else {
         (206, 0, 0)
     };
 
-    let cached = (http_code == 200 || http_code == 206).then(|| CachedUrl {
-        expire_unix: parse_expire_param(&url).unwrap_or_else(|| now_unix_i64() + 3600),
+    let expire_unix = hls_url
+        .as_deref()
+        .and_then(parse_expire_param)
+        .or_else(|| parse_expire_param(&url))
+        .unwrap_or_else(|| now_unix_i64() + 3600);
+    let cached = (http_code == 200 || http_code == 206).then(move || CachedUrl {
+        expire_unix,
         url,
         user_agent: profile.user_agent.to_owned(),
         client: profile.key.to_owned(),
         itag,
         mime,
         content_length: content_len,
+        hls_url,
+        duration_secs,
     });
     ProbeOutcome {
         client: profile.key,
@@ -583,7 +779,8 @@ pub fn resolve_track(
 ) -> Result<ResolveResult, String> {
     let now = now_unix_i64();
     if let Some(entry) = cache.urls.get(video_id) {
-        if entry.expire_unix - URL_SAFETY_MARGIN_SECS > now {
+        let stale_non_hls_visionos = entry.client == "visionos" && entry.hls_url.is_none();
+        if !stale_non_hls_visionos && entry.expire_unix - URL_SAFETY_MARGIN_SECS > now {
             return Ok(ResolveResult {
                 entry: entry.clone(),
                 api_ms: 0,
@@ -657,12 +854,41 @@ pub fn download_track(track: &Track, cookie: Option<&str>) -> Result<PathBuf, St
         })
         .take(64)
         .collect();
-    let ext = if res.entry.mime.contains("mp4") { "m4a" } else { "webm" };
+    let ext = if res.entry.hls_url.is_some() {
+        "aac"
+    } else if res.entry.mime.contains("mp4") {
+        "m4a"
+    } else {
+        "webm"
+    };
     let dst = dir.join(format!("{} [{}].{ext}", safe_title.trim(), track.id));
     let tmp = dst.with_extension(format!("{ext}.part"));
     let mut file = fs::File::create(&tmp).map_err(|e| format!("create failed: {e}"))?;
 
-    let dl_res: Result<(), String> = (|| {
+    let dl_res: Result<(), String> = if let Some(ref hls_url) = res.entry.hls_url {
+        (|| {
+            let segs = fetch_hls_segments(&agent, hls_url, &res.entry.user_agent)?;
+            for seg in segs {
+                let resp = agent
+                    .get(&seg.url)
+                    .set("User-Agent", &res.entry.user_agent)
+                    .call()
+                    .map_err(|e| format!("download failed: {e}"))?;
+                let status = resp.status();
+                if status >= 400 {
+                    return Err(format!("download failed: HTTP {status}"));
+                }
+                let mut seg_bytes = Vec::new();
+                resp.into_reader()
+                    .read_to_end(&mut seg_bytes)
+                    .map_err(|e| format!("read failed: {e}"))?;
+                let adts = strip_id3v2(&seg_bytes);
+                file.write_all(adts).map_err(|e| format!("write failed: {e}"))?;
+            }
+            Ok(())
+        })()
+    } else {
+        (|| {
         let mut offset: u64 = 0;
         let mut total = res.entry.content_length;
         let mut buf = vec![0u8; 64 * 1024];
@@ -715,7 +941,8 @@ pub fn download_track(track: &Track, cookie: Option<&str>) -> Result<PathBuf, St
             }
         }
         Ok(())
-    })();
+        })()
+    };
 
     drop(file);
     if let Err(e) = dl_res {
@@ -738,7 +965,7 @@ pub fn list_local_downloads() -> Vec<ListRow> {
     for entry in rd.flatten() {
         let path: PathBuf = entry.path();
         let ext = path.extension().and_then(|s| s.to_str()).unwrap_or("");
-        if !matches!(ext, "m4a" | "mp3" | "flac" | "ogg") {
+        if !matches!(ext, "m4a" | "aac" | "mp3" | "flac" | "ogg") {
             continue;
         }
         let stem = path.file_stem().and_then(|s| s.to_str()).unwrap_or("Unknown");
@@ -766,7 +993,7 @@ pub fn local_download_for(id: &str) -> Option<PathBuf> {
     for entry in rd.flatten() {
         let p = entry.path();
         let ext = p.extension().and_then(|s| s.to_str()).unwrap_or("");
-        if !matches!(ext, "m4a" | "mp3" | "flac" | "ogg") {
+        if !matches!(ext, "m4a" | "aac" | "mp3" | "flac" | "ogg") {
             continue;
         }
         if let Some(stem) = p.file_stem().and_then(|s| s.to_str()) {
@@ -785,6 +1012,7 @@ fn send_ytm_once(
     cookie: Option<&str>,
 ) -> Result<(u16, crate::http::Response), String> {
     let profile = CLIENTS[3]; // WEB_REMIX
+    let mut payload = body.clone();
     let mut req = agent
         .post(url)
         .set("User-Agent", profile.user_agent)
@@ -795,13 +1023,21 @@ fn send_ytm_once(
         .set("Referer", "https://music.youtube.com/")
         .set("Content-Type", "application/json");
     if let Some(c) = cookie {
-        req = req.set("Cookie", c).set("X-Goog-AuthUser", "0");
+        let selected = crate::auth::load_selected_profile();
+        if let Some(ctx) = payload.get_mut("context") {
+            crate::auth::apply_profile_context(ctx, &selected);
+        }
+        let (au, pid) = crate::auth::profile_headers(&selected);
+        req = req.set("Cookie", c).set("X-Goog-AuthUser", &au);
+        if let Some(ref p) = pid {
+            req = req.set("X-Goog-PageId", p);
+        }
         if let Some(auth) = crate::auth::build_auth_header(c, ORIGIN_YTM, now_unix_i64().max(0) as u64) {
             req = req.set("Authorization", &auth);
         }
     }
     let resp = req
-        .send_json(body.clone())
+        .send_json(payload)
         .map_err(|e| format!("request failed: {e}"))?;
     if let Some(c) = cookie {
         let _ = crate::auth::persist_set_cookies(c, &resp.set_cookies());
@@ -1548,5 +1784,28 @@ mod tests {
         assert!(!is_safe_track_id("../evil"));
         assert!(!is_safe_track_id("a/b"));
         assert!(!is_safe_track_id("a\\b"));
+    }
+
+    #[test]
+    fn parses_hls_audio_playlists_segments_and_id3v2() {
+        let master = r#"#EXTM3U
+#EXT-X-MEDIA:URI="https://manifest.googlevideo.com/api/manifest/hls_playlist/expire/1798695663/itag/233/a",TYPE=AUDIO,GROUP-ID="233",DEFAULT=YES
+#EXT-X-MEDIA:URI="https://manifest.googlevideo.com/api/manifest/hls_playlist/expire/1798695663/itag/234/b",TYPE=AUDIO,GROUP-ID="234",DEFAULT=YES
+"#;
+        let (itag, uri) = pick_best_hls_audio_playlist(master).expect("pick 234");
+        assert_eq!(itag, 234);
+        assert!(uri.ends_with("/itag/234/b"));
+
+        let media = "#EXTM3U\n#EXTINF:7.0,\nhttps://rr1.googlevideo.com/seg0\n#EXTINF:5.5,\nhttps://rr1.googlevideo.com/seg1\n#EXT-X-ENDLIST\n";
+        let segs = parse_hls_segments(media);
+        assert_eq!(segs.len(), 2);
+        assert_eq!(segs[0].url, "https://rr1.googlevideo.com/seg0");
+        assert!((segs[0].duration_secs - 7.0).abs() < 1e-6);
+        assert!((segs[1].duration_secs - 5.5).abs() < 1e-6);
+
+        // Synthetic 10-byte ID3 header + 4-byte payload followed by ADTS syncword 0xFF 0xF1
+        let tagged = [b'I', b'D', b'3', 3, 0, 0, 0, 0, 0, 4, 1, 2, 3, 4, 0xff, 0xf1];
+        assert_eq!(strip_id3v2(&tagged), &[0xff, 0xf1]);
+        assert_eq!(strip_id3v2(&[0xff, 0xf1, 0x50]), &[0xff, 0xf1, 0x50]);
     }
 }
