@@ -1,6 +1,6 @@
 [package]
 name = "mintube-core"
-version = "1.0.1"
+version = "1.1.0"
 edition = "2021"
 description = "Ultra-fast zero-yt-dlp pure-Rust YouTube Music TUI player"
 license = "MIT"
