@@ -41,4 +41,5 @@
     <string name="track_failed">Could not play “%s”</string>
     <string name="channel">Playback</string>
     <string name="profiles_failed">Could not load your profiles</string>
+    <string name="sign_in_again">Session expired. Tap to sign in again.</string>
 </resources>

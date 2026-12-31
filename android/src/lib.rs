@@ -24,6 +24,7 @@ mod player;
 mod r {
     include!(env!("MINTUBE_R", "build with: cargo run --manifest-path android/apk/Cargo.toml"));
 }
+mod session;
 mod ui;
 
 use std::cell::{Cell, RefCell};
@@ -58,7 +59,8 @@ pub enum Ev {
     Rows(u64, Result<Vec<ListRow>, String>),
     Radio(String, Vec<Track>),
     Lyrics(String, Option<LyricsData>),
-    Auth(auth::AuthStatus),
+    /// Result of a session check, and whether the user is waiting for it.
+    Session(session::Health, bool),
     Saved(String, bool),
     Art(String),
     Playable(String),
@@ -181,6 +183,9 @@ pub fn register_source(serial: i32, fetch: Arc<Fetch>) {
 impl App {
     fn handle(&mut self, env: Env, ev: Ev) {
         let p = &mut self.player;
+        if matches!(ev, Ev::Create(_) | Ev::Start) {
+            session::opened(); // Before any page asks for the cookie.
+        }
         match &ev {
             Ev::Create(_) => p.restore(),
             Ev::Stop => p.save(env),
