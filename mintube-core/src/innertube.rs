@@ -15,6 +15,9 @@ const PLAYER_URL_YT: &str = "https://www.youtube.com/youtubei/v1/player?prettyPr
 const PLAYER_URL_YTM: &str = "https://music.youtube.com/youtubei/v1/player?prettyPrint=false";
 const SEARCH_URL_YTM: &str = "https://music.youtube.com/youtubei/v1/search?prettyPrint=false";
 const BROWSE_URL_YTM: &str = "https://music.youtube.com/youtubei/v1/browse?prettyPrint=false";
+#[cfg(any(target_os = "android", test))]
+#[cfg_attr(test, allow(dead_code))]
+const SUGGEST_URL_YTM: &str = "https://music.youtube.com/youtubei/v1/music/get_search_suggestions?prettyPrint=false";
 const NEXT_URL_YTM: &str = "https://music.youtube.com/youtubei/v1/next?prettyPrint=false";
 const PROBE_BYTES: usize = 16 * 1024;
 const URL_SAFETY_MARGIN_SECS: i64 = 300;
@@ -639,10 +642,11 @@ pub fn probe_client(
 
     // Resolve HLS audio-only playlist when available (bypasses YouTube's ~1 MiB 403 wall on
     // adaptiveFormats direct URLs while delivering 128 kbps ADTS AAC across the full track).
+    // Android plays the direct file, so it skips this extra request.
     let hls_audio: Option<(i64, String)> = resp_json
         .pointer("/streamingData/hlsManifestUrl")
         .and_then(Value::as_str)
-        .filter(|u| u.starts_with("https://"))
+        .filter(|u| !cfg!(target_os = "android") && u.starts_with("https://"))
         .and_then(|master_url| {
             let r = agent
                 .get(master_url)
@@ -779,7 +783,7 @@ pub fn resolve_track(
 ) -> Result<ResolveResult, String> {
     let now = now_unix_i64();
     if let Some(entry) = cache.urls.get(video_id) {
-        let stale_non_hls_visionos = entry.client == "visionos" && entry.hls_url.is_none();
+        let stale_non_hls_visionos = !cfg!(target_os = "android") && entry.client == "visionos" && entry.hls_url.is_none();
         if !stale_non_hls_visionos && entry.expire_unix - URL_SAFETY_MARGIN_SECS > now {
             return Ok(ResolveResult {
                 entry: entry.clone(),
@@ -1236,6 +1240,44 @@ pub fn fetch_browse_rows(
     Ok(out)
 }
 
+/// Songs, artists, albums and playlists matching a half-typed query. Roughly three times faster
+/// and five times smaller than a full search.
+#[cfg(any(target_os = "android", test))]
+#[cfg_attr(test, allow(dead_code))]
+pub fn search_suggestions(
+    agent: &crate::http::Client,
+    input: &str,
+    visitor_data: Option<&str>,
+    cookie: Option<&str>,
+) -> Result<Vec<ListRow>, String> {
+    let body = json!({ "input": input, "context": build_client_json(CLIENTS[3], visitor_data) });
+    let json = post_ytm_json(agent, SUGGEST_URL_YTM, body, cookie)?;
+    let mut out = Vec::new();
+    collect_suggestions(&json, &mut out);
+    Ok(out)
+}
+
+#[cfg(any(target_os = "android", test))]
+fn collect_suggestions(v: &Value, out: &mut Vec<ListRow>) {
+    match v {
+        Value::Object(map) => {
+            let Some(item) = map.get("musicResponsiveListItemRenderer") else {
+                return map.values().for_each(|c| collect_suggestions(c, out));
+            };
+            // Only artists, albums and playlists carry a page of their own; their play overlay
+            // must not make them look like songs.
+            let is_page = item.get("navigationEndpoint").is_some_and(|n| n.get("browseEndpoint").is_some());
+            if is_page {
+                collect_rows(v, out, usize::MAX, true);
+            } else if let Some(t) = parse_responsive_track(item) {
+                push_unique_row(out, ListRow::Track(t));
+            }
+        }
+        Value::Array(arr) => arr.iter().for_each(|c| collect_suggestions(c, out)),
+        _ => {}
+    }
+}
+
 /// Songs YouTube Music would play after `video_id` (its automatic "radio" queue), seed first.
 pub fn fetch_radio(
     agent: &crate::http::Client,
@@ -1688,7 +1730,11 @@ fn parse_responsive_track(item: &Value) -> Option<Track> {
     for part in meta.split('•').map(str::trim).filter(|s| !s.is_empty()) {
         if looks_like_duration(part) {
             duration = part.to_owned();
-        } else if artist.is_empty() && !matches!(part, "Song" | "Video" | "Album" | "Single") {
+        } else if artist.is_empty()
+            && !matches!(part, "Song" | "Video" | "Album" | "Single")
+            && !part.ends_with(" views")
+            && !part.ends_with(" plays")
+        {
             artist = part.to_owned();
         }
     }
@@ -1868,6 +1914,24 @@ mod tests {
             }
             _ => panic!("expected Track"),
         }
+    }
+
+    #[test]
+    fn suggestions_tell_songs_from_pages() {
+        let col = |t: &str| json!({ "musicResponsiveListItemFlexColumnRenderer": { "text": { "runs": [{ "text": t }] } } });
+        let overlay = json!({ "playEndpoint": { "watchEndpoint": { "videoId": "5NV6Rdv1a3I" } } });
+        let v = json!([
+            { "musicResponsiveListItemRenderer": {
+                "navigationEndpoint": { "browseEndpoint": { "browseId": "UCabc" } },
+                "overlay": overlay, "flexColumns": [col("Tim Maia"), col("5.84M monthly audience")] } },
+            { "musicResponsiveListItemRenderer": {
+                "navigationEndpoint": { "watchEndpoint": { "videoId": "5NV6Rdv1a3I" } },
+                "overlay": overlay, "flexColumns": [col("Sossego"), col("Song • Tim Maia • 90M plays")] } }
+        ]);
+        let mut out = Vec::new();
+        collect_suggestions(&v, &mut out);
+        assert!(matches!(&out[0], ListRow::Collection(c) if c.browse_id == "UCabc" && c.title == "Tim Maia"));
+        assert!(matches!(&out[1], ListRow::Track(t) if t.title == "Sossego" && t.artist == "Tim Maia"));
     }
 
     #[test]

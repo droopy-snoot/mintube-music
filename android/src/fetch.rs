@@ -170,7 +170,7 @@ impl Fetch {
         let unique = self as *const _ as usize;
         let part = dir.join(format!("{}.{unique:x}.part", self.id));
         let result = self.download(&part).and_then(|()| {
-            fs::rename(&part, dir.join(format!("{}.m4a", self.id))).map_err(|e| e.to_string())
+            commit(&part, &dir.join(format!("{}.m4a", self.id))).map_err(|e| e.to_string())
         });
         if result.is_err() {
             let _ = fs::remove_file(&part);
@@ -292,6 +292,12 @@ pub fn offline_tracks() -> Vec<Track> {
     read_index()
 }
 
+/// Rename only once the bytes are on storage, so a power cut cannot leave an empty file behind.
+fn commit(tmp: &Path, path: &Path) -> std::io::Result<()> {
+    fs::File::open(tmp)?.sync_all()?;
+    fs::rename(tmp, path)
+}
+
 fn read_index() -> Vec<Track> {
     let raw = fs::read(offline_dir().join("index.json")).unwrap_or_default();
     serde_json::from_slice(&raw).unwrap_or_default()
@@ -300,7 +306,7 @@ fn read_index() -> Vec<Track> {
 fn write_index(tracks: &[Track]) -> Result<(), String> {
     let (path, tmp) = (offline_dir().join("index.json"), offline_dir().join("index.tmp"));
     let json = serde_json::to_vec(tracks).map_err(|e| e.to_string())?;
-    fs::write(&tmp, json).and_then(|()| fs::rename(&tmp, &path)).map_err(|e| e.to_string())
+    fs::write(&tmp, json).and_then(|()| commit(&tmp, &path)).map_err(|e| e.to_string())
 }
 
 pub fn is_offline(id: &str) -> bool {
