@@ -59,7 +59,7 @@ What the Android app does and the desktop app does not yet, checked against `mai
 
 - [ ] **Emulator smoke test in CI:** launch, search, play, next song. (M)
 - [ ] **Signed APKs on GitHub Releases**, with a signing key kept by the maintainer. (S)
-- [ ] **Canary for YouTube changes:** a daily resolver check that opens an issue when streams break. (S)
+- [x] **Canary for YouTube changes:** a 6-hourly resolver check (`canary.yml`) that runs `mintube-core doctor --json` and opens/closes a deduplicated `youtube-canary` issue when streams break. (S)
 
 ## Decided against
 
