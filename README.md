@@ -70,7 +70,7 @@
   <tr>
     <td colspan="2" align="center">
       <img src="assets/screenshots/signin-modal.png" alt="In-app guided Sign-In modal" width="76%" /><br />
-      <sub><b>Built-in Sign-In Modal</b> — Click the little <code>⚷</code> key (or press <code>K</code>) to unlock Home, Playlists, Fav &amp; YouTube Premium</sub>
+      <sub><b>Built-in Sign-In Modal</b> — Click the little <code>⚷</code> key (or press <code>K</code>) to unlock Home, Playlists, Liked &amp; YouTube Premium</sub>
     </td>
   </tr>
 </table>
@@ -117,7 +117,7 @@ Every release includes `SHA256SUMS.txt` for integrity verification.
 
 ## Sign-In Guide (Click the Tiny `⚷` Key)
 
-Guest search works right away with no account. To unlock **Home, Playlists, Fav, Albums, followed Artists, and YouTube Premium**:
+Guest search works right away with no account. To unlock **Home, Playlists, Liked, Albums, followed Artists, and YouTube Premium**:
 
 1. **Click the little `⚷` key** in the bottom-left corner next to `● Guest` (or press **`K`**).
 2. Click **`[1] ↗ Browser`** — opens a clean **Private / Incognito** window at `music.youtube.com` (automatically falls back to another browser if your default fails to launch). Sign in normally.
@@ -139,17 +139,17 @@ Guest search works right away with no account. To unlock **Home, Playlists, Fav,
 
 | Key / Mouse | Action | Key / Mouse | Action |
 | --- | --- | --- | --- |
-| `K` / Click **`⚷`** | Open Sign-In / Account modal | `Space` | Play / Pause |
-| `1`–`8` / `Tab` | Switch source | `n` / `p` | Next / Previous track |
+| `K` / Click **`⚷`** | Open Sign-In / Account modal | `Space` / Click **`▶`** | Play / Pause |
+| `1`–`8` / `Tab` | Switch source | `n` / `p` / Click **`▸▸`** **`◂◂`** | Next / Previous track |
 | `j` / `k` / `↑` / `↓` | Move selection | `f` / `b` | Seek `+5s` / `-5s` |
-| `g` / `G` | Top / Bottom | `+` / `-` / `m` | Volume up / down / mute |
-| `Enter` / `l` / Click | Play / Open | `s` / `r` | Shuffle / Repeat (`Off`/`All`/`One`) |
-| `Esc` / `h` | Back | `a` / `e` / `C` | Queue / Play next / Clear queue |
+| `g` / `G` / `PgUp` / `PgDn` / Scroll bar | Top / Bottom / By page / Jump | `+` / `-` / `m` | Volume up / down / mute |
+| `Enter` / `l` / Click | Play / Open | `s` / `r` / Click **`⇄`** **`↻`** | Shuffle / Repeat (`Off`/`All`/`One`) |
+| `Esc` / `h` | Clear filter, then back | `a` / `e` / `C` | Queue / Play next / Clear queue |
 | `S` / `/` | Search / Filter | `d` | Save offline (`.m4a`) |
 | `y` / `u` | Toggle panel / Lyrics ↔ Up Next | Click lyric / bar | Exact seek |
-| `[` / `]` / Wheel | Scroll lyrics | Hover + Scroll | Volume slider |
+| `[` / `]` / Wheel | Scroll lyrics | Click / Hover + Scroll | Volume slider |
 | `?` / `q` | Help / Quit | `F` / Click **`♡`** | Like / unlike the playing song |
-| `P` / Click **Play all** | Play the open list, Fav or Downloads | `R` / Click **Shuffle all** | Shuffle and play it |
+| `P` / Click **Play all** | Play the open list, Liked or Downloads | `R` / Click **Shuffle all** | Shuffle and play it |
 | `x` / `C` | Remove one / all recent searches | `↑` / `↓` + `Enter` / Click | Run a recent search |
 
 ---

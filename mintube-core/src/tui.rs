@@ -40,7 +40,7 @@ use crate::innertube::{
     fetch_lyrics_data, fetch_mini_cover_bytes, fetch_radio, invalidate_cached_url,
     list_local_downloads, load_cache, load_cookie_header, load_volume_pct, local_download_for,
     make_agent, prefetch_hls_to_cache, resolve_track, resolve_track_excluding, save_volume_pct,
-    search_songs, search_suggestions, tidy_audio_cache, BrowsePage, CachedUrl, ListRow, LyricLine,
+    search_songs, search_suggestions, tidy_audio_cache, BrowsePage, CachedUrl, Collection, ListRow, LyricLine,
     LyricsData, ResolverCache, Track, CLIENTS,
 };
 use crate::sixel::{
@@ -60,7 +60,7 @@ const LINE_COL: Color = Color::Rgb(0x29, 0x25, 0x30);
 const TRACK_COL: Color = Color::Rgb(0x36, 0x31, 0x40);
 const FG: Color = Color::Rgb(0xF2, 0xF0, 0xF5);
 const FG_SOFT: Color = Color::Rgb(0xA4, 0x9D, 0xAD);
-const FG_DIM: Color = Color::Rgb(0x63, 0x5D, 0x6B);
+const FG_DIM: Color = Color::Rgb(0x85, 0x7E, 0x8F);
 const MINT_1: Color = Color::Rgb(0x14, 0xB8, 0xA6);
 const MINT_2: Color = Color::Rgb(0x2D, 0xD4, 0xBF);
 const MINT_3: Color = Color::Rgb(0x6E, 0xE7, 0xB7);
@@ -100,7 +100,7 @@ impl Source {
         match self {
             Self::Home => t("Home"),
             Self::Playlists => t("Playlists"),
-            Self::Fav => t("Fav"),
+            Self::Fav => t("Liked"),
             Self::Albums => t("Albums"),
             Self::Artists => t("Artists"),
             Self::Search => t("Search"),
@@ -191,8 +191,6 @@ type Listed = Result<(Vec<ListRow>, Option<String>), String>;
 
 struct StreamMeta {
     itag: i64,
-    api_ms: u128,
-    cached: bool,
 }
 
 #[derive(Clone)]
@@ -207,7 +205,6 @@ enum BgEvent {
         sub_title: Option<String>,
         open_seq: u64,
         result: Listed,
-        ms: u128,
     },
     /// A further page of the list with this id.
     More(u64, Listed),
@@ -241,7 +238,6 @@ enum BgEvent {
         seq: u64,
         quick: bool,
         result: Result<Vec<ListRow>, String>,
-        ms: u128,
     },
 }
 
@@ -265,7 +261,11 @@ struct App {
     login_msg: String,
     login_err: bool,
     login_busy: bool,
+    status_at: Instant,
     last_auth_row: Rect,
+    /// Shuffle, previous, play or pause, next, repeat.
+    last_controls: [Rect; 5],
+    last_volume_bar: Rect,
     auth_hovered: bool,
     last_login_btns: [Rect; 4], // [Open Browser, Paste & Sign In, Refresh, Sign Out]
     last_login_close: Rect,
@@ -428,6 +428,9 @@ impl App {
             profiles_loading: false,
             last_profile_rows: Vec::new(),
             show_right: true,
+            status_at: Instant::now(),
+            last_controls: [Rect::default(); 5],
+            last_volume_bar: Rect::default(),
             right_tab: RightTab::Lyrics,
             lyrics_track_id: None,
             lyrics_lines: Vec::new(),
@@ -474,7 +477,7 @@ impl App {
             status: if cookie.is_some() {
                 t("Loading…").to_owned()
             } else {
-                t("Press S to search").to_owned()
+                String::new()
             },
             status_is_err: false,
             audio: AudioEngine::new(init_vol),
@@ -616,7 +619,7 @@ impl App {
                 self.login_err = false;
                 self.login_busy = true;
                 self.login_msg = format!("Switched to {} · loading library…", prof.name);
-                self.set_status(format!("Profile: {}", prof.name), false);
+                self.set_status(format!("{} {}", t("Profile:"), prof.name), false);
                 self.sub_view = None;
                 self.open_seq += 1;
                 self.clear_library();
@@ -714,7 +717,7 @@ impl App {
                 self.profiles_loading = false;
                 self.login_err = false;
                 self.login_msg = "Signed out. Saved cookies removed.".to_owned();
-                self.set_status("Signed out", false);
+                self.set_status(t("Signed out"), false);
                 self.clear_library();
                 self.switch_source(Source::Search);
             }
@@ -733,8 +736,113 @@ impl App {
         }
     }
 
+    /// Drops the last message, so that the header counts the list again.
     fn show_count(&mut self) {
-        self.set_status(format!("{} items", self.shown_list().0), false);
+        self.set_status("", false);
+    }
+
+    /// Whether this screen stays empty until the user signs in.
+    fn wants_sign_in(&self) -> bool {
+        self.cookie.is_none()
+            && self.sub_view.is_none()
+            && self.source != Source::Home
+            && self.source.browse_info().is_some()
+    }
+
+    fn message_expired(&self) -> bool {
+        !self.status.is_empty() && !self.status_is_err && !self.busy && self.status_at.elapsed() >= MESSAGE_TIME
+    }
+
+    /// "120 songs", or with a filter "3 of 120".
+    fn count_text(&self, visible: &[ListRow]) -> String {
+        let (total, more) = match (self.source, &self.sub_view) {
+            (Source::Queue, _) => (self.queue.len(), false),
+            (_, Some(sv)) => (sv.rows.len(), sv.paging.next.is_some()),
+            _ => {
+                let i = self.source.index();
+                (self.lists[i].len(), self.paging[i].next.is_some())
+            }
+        };
+        let plus = if more { "+" } else { "" };
+        if total == 0 {
+            return String::new();
+        }
+        if !self.filter_text.trim().is_empty() {
+            return format!("{} {} {total}{plus} · {}", visible.len(), t("of"), t("[Esc] clear filter"));
+        }
+        let songs = visible.iter().all(|r| matches!(r, ListRow::Track(_)));
+        let noun = match (songs, total) {
+            (true, 1) => t("song"),
+            (true, _) => t("songs"),
+            (false, 1) => t("item"),
+            (false, _) => t("items"),
+        };
+        format!("{total}{plus} {noun}")
+    }
+
+    /// What an empty list says, and the key that helps.
+    fn empty_text(&self) -> (String, &'static str) {
+        let filter = self.filter_text.trim();
+        let query = self.search_query.trim();
+        if self.busy {
+            (format!("{} {}", SPINNER[self.tick % SPINNER.len()], t("Loading…")), "")
+        } else if !filter.is_empty() {
+            (format!("{} “{filter}”", t("No match for")), t("[Esc] clear filter"))
+        } else if self.wants_sign_in() {
+            (t("Sign in to see your library").to_owned(), t("[K] sign in"))
+        } else if self.status_is_err {
+            (self.status.clone(), t("[L] try again"))
+        } else if self.sub_view.is_some() {
+            (t("Nothing here yet").to_owned(), t("[Esc] back"))
+        } else {
+            match self.source {
+                Source::Search if self.input_mode == InputMode::Search && query.is_empty() => {
+                    (t("Type a song, artist or album").to_owned(), "")
+                }
+                Source::Search if self.input_mode == InputMode::Search => (String::new(), ""),
+                Source::Search if !query.is_empty() => {
+                    (format!("{} “{query}”", t("Nothing found for")), t("[S] search again"))
+                }
+                Source::Search => (t("Find songs, artists and albums").to_owned(), t("[S] search")),
+                Source::Downloads => (t("No songs saved yet").to_owned(), t("[d] on a song saves it for offline")),
+                Source::Queue => (t("The queue is empty").to_owned(), t("[a] on a song adds it")),
+                _ => (t("Nothing here yet").to_owned(), t("[L] refresh")),
+            }
+        }
+    }
+
+    fn over_scroll_bar(&self, x: u16, y: u16, len: usize) -> bool {
+        let list = self.last_list_area;
+        len > list.height as usize && self.recent_shown().is_empty() && x + 1 == list.right() && list.contains((x, y).into())
+    }
+
+    /// Moves to a point of the list, from a click at `row` of the scroll bar.
+    fn scroll_to(&mut self, row: u16) {
+        let (len, height) = (self.shown_len(), self.last_list_area.height.max(2) as usize);
+        let at = (row.saturating_sub(self.last_list_area.y) as usize).min(height - 1);
+        if len > 0 {
+            self.list_state.select(Some(at * (len - 1) / (height - 1)));
+            self.last_view = None;
+        }
+    }
+
+    fn cycle_repeat(&mut self) {
+        self.repeat = match self.repeat {
+            RepeatMode::Off => RepeatMode::All,
+            RepeatMode::All => RepeatMode::One,
+            RepeatMode::One => RepeatMode::Off,
+        };
+    }
+
+    fn press_control(&mut self, i: usize) {
+        match i {
+            0 => self.toggle_shuffle(),
+            1 => self.skip(-1, false),
+            2 if self.current.is_none() => self.activate_selected(),
+            2 => self.audio.toggle_pause(),
+            3 => self.skip(1, false),
+            _ => self.cycle_repeat(),
+        }
     }
 
     fn signed_in(&self) -> bool {
@@ -871,6 +979,7 @@ impl App {
 
     fn set_status(&mut self, msg: impl Into<String>, is_err: bool) {
         self.status = msg.into();
+        self.status_at = Instant::now();
         self.status_is_err = is_err;
     }
 
@@ -886,13 +995,13 @@ impl App {
         }
         if src == Source::Downloads {
             self.lists[src.index()] = list_local_downloads().into();
-            self.set_status(format!("{} offline", self.lists[src.index()].len()), false);
+            self.show_count();
         } else if src == Source::Queue {
-            self.set_status(format!("{} queued", self.queue.len()), false);
+            self.show_count();
         } else if src != Source::Search && self.lists[src.index()].is_empty() {
             self.load_source(src, false);
         } else {
-            self.set_status(format!("{} items", self.lists[src.index()].len()), false);
+            self.show_count();
         }
         let len = self.shown_len();
         self.list_state.select((len > 0).then_some(0));
@@ -901,7 +1010,7 @@ impl App {
     fn load_source(&mut self, src: Source, force: bool) {
         if src == Source::Downloads {
             self.lists[src.index()] = list_local_downloads().into();
-            self.set_status(format!("{} offline", self.lists[src.index()].len()), false);
+            self.show_count();
             return;
         }
         if src == Source::Search {
@@ -915,7 +1024,7 @@ impl App {
             return;
         }
         if self.cookie.is_none() && src != Source::Home {
-            self.set_status("Click ⚷ (or press K) to sign in", true);
+            self.show_count();
             return;
         }
         if src == Source::Fav {
@@ -931,7 +1040,7 @@ impl App {
 
     fn open_collection(&mut self, browse_id: String, title: String) {
         self.busy = true;
-        self.set_status("Opening…", false);
+        self.set_status(t("Loading…"), false);
         self.open_seq += 1;
         self.spawn_first_page(self.source, Some(title), browse_id, false, PAGE_ROWS);
     }
@@ -950,7 +1059,6 @@ impl App {
         let agent = Arc::clone(&self.http_client);
         let open_seq = self.open_seq;
         thread::spawn(move || {
-            let t0 = Instant::now();
             let result = fetch_browse_page(
                 &agent,
                 BrowsePage::First(&browse_id),
@@ -964,7 +1072,6 @@ impl App {
                 sub_title,
                 open_seq,
                 result,
-                ms: t0.elapsed().as_millis(),
             });
         });
     }
@@ -1089,7 +1196,6 @@ impl App {
         let cookie = self.cookie.clone();
         let agent = Arc::clone(&self.http_client);
         thread::spawn(move || {
-            let t0 = Instant::now();
             let result = if quick {
                 search_suggestions(&agent, &q, vd.as_deref(), cookie.as_deref())
             } else {
@@ -1099,7 +1205,6 @@ impl App {
                 seq,
                 quick,
                 result,
-                ms: t0.elapsed().as_millis(),
             });
         });
     }
@@ -1339,8 +1444,6 @@ impl App {
             self.busy = false;
             self.stream_meta = Some(StreamMeta {
                 itag: 0,
-                api_ms: 0,
-                cached: true,
             });
             self.set_status(t("Playing offline"), false);
             self.audio.play_local(p);
@@ -1349,8 +1452,6 @@ impl App {
             self.playing_cache_path = Some(cached_path.clone());
             self.stream_meta = Some(StreamMeta {
                 itag: 0,
-                api_ms: 0,
-                cached: true,
             });
             self.set_status(t("Cached · disk"), false);
             self.audio.play_local(cached_path);
@@ -1533,13 +1634,13 @@ impl App {
                 .map(|i| i + 1)
                 .unwrap_or(0)
                 .min(self.queue.len());
-            self.set_status(format!("Up next: {}", truncate_w(&track.title, 24)), false);
+            self.set_status(format!("{} {}", t("Up next:"), truncate_w(&track.title, 24)), false);
             if let Some(orig) = &mut self.queue_original {
                 orig.push(track.clone());
             }
             self.queue.insert(at, track);
         } else {
-            self.set_status(format!("Queued: {}", truncate_w(&track.title, 24)), false);
+            self.set_status(format!("{} {}", t("Queued:"), truncate_w(&track.title, 24)), false);
             if let Some(orig) = &mut self.queue_original {
                 orig.push(track.clone());
             }
@@ -1570,7 +1671,7 @@ impl App {
             .select((!self.queue.is_empty()).then_some(at.min(self.queue.len() - 1)));
         self.needs_sixel_clear = !self.kitty_gfx;
         self.prefetch_next_in_queue();
-        self.set_status(format!("Removed: {}", truncate_w(&gone.title, 24)), false);
+        self.set_status(format!("{} {}", t("Removed:"), truncate_w(&gone.title, 24)), false);
     }
 
     fn download_selected(&mut self) {
@@ -1582,7 +1683,7 @@ impl App {
             return;
         };
         self.busy = true;
-        self.set_status(format!("Saving {}", truncate_w(&track.title, 24)), false);
+        self.set_status(format!("{} {}", t("Saving"), truncate_w(&track.title, 24)), false);
         let tx = self.tx.clone();
         let cookie = self.cookie.clone();
         thread::spawn(move || {
@@ -1691,7 +1792,6 @@ impl App {
                     source,
                     sub_title,
                     result: Ok((rows, next)),
-                    ms,
                     ..
                 } => {
                     self.busy = false;
@@ -1704,6 +1804,7 @@ impl App {
                         collections: sub_title.is_none() && source.browse_info().is_some_and(|b| b.1),
                     };
                     if let Some(title) = sub_title {
+                        self.filter_text.clear();
                         self.sub_view = Some(SubView { title, rows: rows.into(), paging });
                         self.list_state.select((count > 0).then_some(0));
                         self.needs_sixel_clear = !self.kitty_gfx;
@@ -1715,7 +1816,7 @@ impl App {
                             self.needs_sixel_clear = !self.kitty_gfx;
                         }
                     }
-                    self.set_status(format!("{count} items · {ms} ms"), false);
+                    self.show_count();
                 }
                 BgEvent::Loaded { result: Err(e), .. } => {
                     self.busy = false;
@@ -1743,7 +1844,7 @@ impl App {
                 }
                 BgEvent::Resolved {
                     track,
-                    result: Ok((entry, api_ms, cached)),
+                    result: Ok((entry, api_ms, _)),
                     auto_play: true,
                 } => {
                     if self.current.as_ref().map(|t| t.id.as_str()) == Some(track.id.as_str()) {
@@ -1751,17 +1852,8 @@ impl App {
                         self.current_client = Some(entry.client.clone());
                         self.stream_meta = Some(StreamMeta {
                             itag: entry.itag,
-                            api_ms,
-                            cached,
                         });
-                        self.set_status(
-                            if cached {
-                                format!("cache · {}", entry.client)
-                            } else {
-                                format!("{api_ms} ms · {}", entry.client)
-                            },
-                            false,
-                        );
+                        self.show_count();
                         self.audio.play_with_cache(track.id, entry, api_ms);
                     }
                 }
@@ -1856,7 +1948,7 @@ impl App {
                 BgEvent::Downloaded(Ok(name)) => {
                     self.busy = false;
                     self.lists[Source::Downloads.index()] = list_local_downloads().into();
-                    self.set_status(format!("Saved {}", truncate_w(&name, 26)), false);
+                    self.set_status(format!("{} {}", t("Saved"), truncate_w(&name, 26)), false);
                 }
                 BgEvent::Downloaded(Err(e)) => {
                     self.busy = false;
@@ -1892,7 +1984,7 @@ impl App {
                         self.cookie = Some(fresh);
                     }
                     if matches!(status, AuthStatus::Expired { .. }) {
-                        self.set_status("Session expired · click ⚷ to sign in", true);
+                        self.set_status(t("Session expired · click ⚷ to sign in"), true);
                         if self.show_login {
                             self.login_err = true;
                             self.login_msg = "Session expired. Follow steps 1–3 to sign in again.".to_owned();
@@ -1961,7 +2053,7 @@ impl App {
                             _ => "Signed in!".to_owned(),
                         };
                         self.login_msg = label;
-                        self.set_status("Signed in", false);
+                        self.set_status(t("Signed in"), false);
                         self.spawn_fetch_profiles();
                         self.load_source(Source::Home, true);
                         self.switch_source(Source::Home);
@@ -1997,7 +2089,7 @@ impl App {
                             merge_radio_tracks(orig, tracks);
                         }
                         if added > 0 {
-                            self.set_status(format!("Radio: +{added} queued"), false);
+                            self.set_status(format!("+{added} {}", t("songs in the queue")), false);
                             self.prefetch_next_in_queue();
                         }
                     }
@@ -2007,7 +2099,6 @@ impl App {
                     seq,
                     quick,
                     result,
-                    ms,
                 } => {
                     let mut reset_sel = false;
                     let mut new_status: Option<(String, bool)> = None;
@@ -2022,7 +2113,6 @@ impl App {
                         seq,
                         quick,
                         result,
-                        ms,
                         &mut reset_sel,
                         &mut new_status,
                         &mut clear_busy,
@@ -2207,14 +2297,24 @@ fn lyrics_target_secs(line_idx: usize, dur_secs: u64, total_lines: usize) -> i64
     (((idx as f64 + 0.5) / total_lines as f64) * dur_secs as f64).round() as i64
 }
 
-fn collection_kind(subtitle: &str) -> &'static str {
-    let head = subtitle.split('•').next().unwrap_or("").trim();
-    match head {
-        "Album" => "ALBUM",
-        "Single" => "SNGL",
+fn collection_kind(c: &Collection) -> &'static str {
+    match c.subtitle.split('•').next().unwrap_or("").trim() {
+        "Album" => t("Album"),
+        "Single" => "Single",
         "EP" => "EP",
-        _ => "LIST",
+        _ if c.browse_id.starts_with("MPRE") => t("Album"),
+        _ if c.browse_id.starts_with("UC") => t("Artist"),
+        _ => "Playlist",
     }
+}
+
+/// First row and height of the scroll bar's thumb, or nothing if the whole list fits.
+fn scroll_thumb(first: usize, height: usize, len: usize) -> Option<(usize, usize)> {
+    if height == 0 || len <= height {
+        return None;
+    }
+    let thumb = (height * height / len).max(1);
+    Some((first.min(len - height) * (height - thumb) / (len - height), thumb))
 }
 
 fn render_mintube_logo_mini(matte: Color) -> Vec<Line<'static>> {
@@ -2244,10 +2344,7 @@ fn level_glyph(v: f32) -> char {
     EQ_GLYPHS[idx.min(EQ_GLYPHS.len() - 1)]
 }
 
-fn eq_inline(playing: bool, paused: bool, eq: [f32; 3]) -> String {
-    if paused {
-        return "❚❚ ".to_owned();
-    }
+fn eq_inline(playing: bool, eq: [f32; 3]) -> String {
     if !playing {
         return "▁▁▁".to_owned();
     }
@@ -2520,23 +2617,18 @@ fn draw_right_panel(f: &mut ratatui::Frame, area: Rect, app: &mut App, snap: &Pl
             Style::default().fg(FG).add_modifier(Modifier::BOLD),
         )));
         let sub = if let Some(ref m) = app.stream_meta {
-            let speed = if m.cached {
-                "cache".to_owned()
-            } else {
-                format!("{}ms", m.api_ms)
-            };
             let codec = match m.itag {
                 140 | 234 | 233 => "AAC",
                 251 => "Opus",
                 0 => "Local",
                 _ => "Audio",
             };
-            let suffix = format!(" · {codec} · {speed}");
+            let suffix = format!(" · {codec}");
             let artist_max = iw_us.saturating_sub(suffix.len());
             if artist_max >= 6 {
                 format!("{}{suffix}", truncate_w(&track.artist, artist_max))
             } else {
-                format!("{codec} · {speed}")
+                codec.to_owned()
             }
         } else {
             truncate_w(&track.artist, iw_us)
@@ -2559,22 +2651,22 @@ fn draw_right_panel(f: &mut ratatui::Frame, area: Rect, app: &mut App, snap: &Pl
         sections[0],
     );
 
+    app.last_lyrics_area = sections[2];
+    if app.current.is_none() && app.right_tab == RightTab::Lyrics {
+        app.last_wrapped_lyrics_len = 0;
+        return;
+    }
+
     // Tab divider header
     let div_w = iw.saturating_sub(4) as usize;
-    let (tab_left, hint_right) = match app.right_tab {
-        RightTab::Lyrics => {
-            if app.lyrics_synced {
-                (
-                    t("Lyrics · SYNC"),
-                    if div_w >= 34 { t("[u] next  [y] hide") } else { "[u] [y]" },
-                )
-            } else {
-                (t("Lyrics"), t("[u] next  [y] hide"))
-            }
-        }
+    let (tab_left, mut hint_right) = match app.right_tab {
+        RightTab::Lyrics => (t("Lyrics"), t("[u] next  [y] hide")),
         RightTab::UpNext => (t("Up Next"), t("[u] lyrics  [y] hide")),
     };
-    let gap = div_w.saturating_sub(tab_left.len() + hint_right.len()).max(1);
+    if tab_left.width() + hint_right.width() + 2 > div_w {
+        hint_right = "[u] [y]";
+    }
+    let gap = div_w.saturating_sub(tab_left.width() + hint_right.width()).max(1);
     let tab_hdr = Paragraph::new(vec![
         Line::from(vec![
             Span::raw("  "),
@@ -2597,28 +2689,12 @@ fn draw_right_panel(f: &mut ratatui::Frame, area: Rect, app: &mut App, snap: &Pl
     app.last_lyrics_area = sections[2];
     match app.right_tab {
         RightTab::Lyrics => {
-            if app.current.is_none() {
-                app.last_wrapped_lyrics_len = 0;
-                let mut empty = Vec::new();
-                for _ in 0..(body_h / 3) {
-                    empty.push(Line::from(""));
-                }
-                empty.push(Line::from(Span::styled(
-                    "Play a track for lyrics",
-                    Style::default().fg(FG_DIM),
-                )));
-                f.render_widget(
-                    Paragraph::new(empty)
-                        .alignment(Alignment::Center)
-                        .style(Style::default().bg(BG)),
-                    sections[2],
-                );
-            } else if app.lyrics_lines.is_empty() {
+            if app.lyrics_lines.is_empty() {
                 app.last_wrapped_lyrics_len = 0;
                 f.render_widget(
                     Paragraph::new(vec![
                         Line::from(""),
-                        Line::from(Span::styled("Fetching lyrics…", Style::default().fg(FG_DIM))),
+                        Line::from(Span::styled(t("Fetching lyrics…"), Style::default().fg(FG_DIM))),
                     ])
                     .alignment(Alignment::Center)
                     .style(Style::default().bg(BG)),
@@ -2683,7 +2759,7 @@ fn draw_right_panel(f: &mut ratatui::Frame, area: Rect, app: &mut App, snap: &Pl
                 f.render_widget(
                     Paragraph::new(vec![
                         Line::from(""),
-                        Line::from(Span::styled("Queue is empty", Style::default().fg(FG_DIM))),
+                        Line::from(Span::styled(t("The queue is empty"), Style::default().fg(FG_DIM))),
                     ])
                     .alignment(Alignment::Center)
                     .style(Style::default().bg(BG)),
@@ -2722,12 +2798,14 @@ fn draw_main(f: &mut ratatui::Frame, area: Rect, app: &mut App, visible: &[ListR
     let title = if let Some(ref sv) = app.sub_view {
         format!("‹ {}", sv.title)
     } else if app.source == Source::Search && !app.search_query.trim().is_empty() {
-        format!("Search · \"{}\"", app.search_query.trim())
+        format!("{} · “{}”", t("Search"), app.search_query.trim())
     } else {
         app.source.name().to_owned()
     };
     let status_txt = if app.busy {
         format!("{} {}", SPINNER[app.tick % SPINNER.len()], app.status)
+    } else if app.status.is_empty() || app.message_expired() {
+        app.count_text(visible)
     } else {
         app.status.clone()
     };
@@ -2788,13 +2866,13 @@ fn draw_main(f: &mut ratatui::Frame, area: Rect, app: &mut App, visible: &[ListR
 
     if show_input {
         let (lbl, val) = match app.input_mode {
-            InputMode::Search => (" Search YouTube Music ", app.search_query.as_str()),
-            InputMode::Filter => (" Filter list ", app.filter_text.as_str()),
+            InputMode::Search => (t(" Search YouTube Music "), app.search_query.as_str()),
+            InputMode::Filter => (t(" Filter list "), app.filter_text.as_str()),
             InputMode::None => ("", ""),
         };
         let hint = match app.input_mode {
-            InputMode::Search => " Enter search · Esc close ",
-            InputMode::Filter => " Live filter · Esc clear ",
+            InputMode::Search => t(" Enter search · Esc close "),
+            InputMode::Filter => t(" Enter keep · Esc clear "),
             InputMode::None => "",
         };
         let input = Paragraph::new(Line::from(vec![
@@ -2822,9 +2900,11 @@ fn draw_main(f: &mut ratatui::Frame, area: Rect, app: &mut App, visible: &[ListR
     let show_minis = w >= 56;
     app.last_show_minis = show_minis;
     let mini_slot = if show_minis { 3usize } else { 0usize }; // 2-col Sixel miniature + 1 space
-    let lead_w = 1 + mini_slot + 5; // "▎" + "[art] " + "  1  " / "  ▶  " / "  ▸  "
+    let num_w = visible.len().to_string().len().max(2);
+    let lead_w = 1 + mini_slot + num_w + 3; // "▎" + "[art] " + "  1  " / "  ▶  " / "  ▸  "
     let tail_w = 2usize; // "● " or "  "
-    let dur_w = 5usize;  // " 4:09" / "ALBUM"
+    let kinds = visible.iter().any(|r| matches!(r, ListRow::Collection(_)));
+    let dur_w = if kinds { 8usize } else { 5 }; // "Playlist" / " 4:09"
     let right_pad = 2usize;
     let col_gap = 2usize;
     let body_w = w.saturating_sub(lead_w + col_gap + tail_w + dur_w + right_pad);
@@ -2832,16 +2912,16 @@ fn draw_main(f: &mut ratatui::Frame, area: Rect, app: &mut App, visible: &[ListR
     let artist_w = body_w.saturating_sub(title_w).max(8);
     let has_any_dur = visible.iter().any(|r| match r {
         ListRow::Track(t) => !t.duration.trim().is_empty(),
-        ListRow::Collection(_) => true,
+        ListRow::Collection(_) => false,
     });
-    let hdr_right = if has_any_dur { "TIME" } else { "" };
+    let hdr_right = if has_any_dur { t("TIME") } else { "" };
 
     let recent = app.recent_shown().to_vec();
     let col_hdr = Line::from(vec![
         Span::raw(" ".repeat(lead_w)),
-        Span::styled(pad_w("TITLE", title_w), Style::default().fg(FG_DIM)),
+        Span::styled(pad_w(t("TITLE"), title_w), Style::default().fg(FG_DIM)),
         Span::raw(" ".repeat(col_gap)),
-        Span::styled(pad_w("ARTIST", artist_w), Style::default().fg(FG_DIM)),
+        Span::styled(pad_w(t("ARTIST"), artist_w), Style::default().fg(FG_DIM)),
         Span::raw(" ".repeat(tail_w)),
         Span::styled(format!("{:>width$}", hdr_right, width = dur_w), Style::default().fg(FG_DIM)),
         Span::raw(" ".repeat(right_pad)),
@@ -2881,24 +2961,15 @@ fn draw_main(f: &mut ratatui::Frame, area: Rect, app: &mut App, visible: &[ListR
         f.render_stateful_widget(List::new(items).style(Style::default().bg(BG)), chunks[3], &mut app.list_state);
         return;
     }
-    f.render_widget(Paragraph::new(col_hdr).style(Style::default().bg(BG)), chunks[2]);
-
     if visible.is_empty() {
-        let msg = if app.busy {
-            format!("{} Loading…", SPINNER[app.tick % SPINNER.len()])
-        } else if app.source == Source::Search {
-            "Press S to search YouTube Music".to_owned()
-        } else if app.source == Source::Downloads {
-            "No downloads yet — press d on any track".to_owned()
-        } else if app.source == Source::Queue {
-            "Queue is empty — press Enter or a on a track".to_owned()
-        } else {
-            "Nothing here yet".to_owned()
-        };
+        let (msg, hint) = app.empty_text();
+        f.render_widget(Paragraph::new("").style(Style::default().bg(BG)), chunks[2]);
         let empty = Paragraph::new(vec![
             Line::from(""),
             Line::from(""),
-            Line::from(Span::styled(msg, Style::default().fg(FG_DIM))),
+            Line::from(Span::styled(msg, Style::default().fg(FG_SOFT))),
+            Line::from(""),
+            Line::from(Span::styled(hint, Style::default().fg(FG_DIM))),
         ])
         .alignment(Alignment::Center)
         .style(Style::default().bg(BG));
@@ -2906,6 +2977,7 @@ fn draw_main(f: &mut ratatui::Frame, area: Rect, app: &mut App, visible: &[ListR
         return;
     }
 
+    f.render_widget(Paragraph::new(col_hdr).style(Style::default().bg(BG)), chunks[2]);
     let cur_id = app.current.as_ref().map(|c| c.id.as_str());
     let selected = app.list_state.selected();
     // Only the rows on screen are built: a list can have thousands, and this runs for every frame.
@@ -2926,18 +2998,14 @@ fn draw_main(f: &mut ratatui::Frame, area: Rect, app: &mut App, visible: &[ListR
                 ListRow::Track(t) => {
                     let is_cur = cur_id == Some(t.id.as_str());
                     let lead = if is_cur {
-                        " ▶  ".to_owned()
+                        format!("{:>num_w$}  ", "▶")
                     } else {
-                        format!("{:>2}  ", i + 1)
+                        format!("{:>num_w$}  ", i + 1)
                     };
                     let lead_col = if is_cur { MINT_2 } else { FG_DIM };
                     let title_col = if is_cur { MINT_2 } else { FG };
                     let dl = if t.local_path.is_some() { "● " } else { "  " };
-                    let dur_txt = if t.duration.trim().is_empty() {
-                        "—"
-                    } else {
-                        t.duration.as_str()
-                    };
+                    let dur_txt = t.duration.trim();
                     ListItem::new(Line::from(vec![
                         bar,
                         mini_pad,
@@ -2957,7 +3025,7 @@ fn draw_main(f: &mut ratatui::Frame, area: Rect, app: &mut App, visible: &[ListR
                     ]))
                 }
                 ListRow::Collection(c) => {
-                    let kind = collection_kind(&c.subtitle);
+                    let kind = collection_kind(c);
                     let clean_sub = c
                         .subtitle
                         .split_once(" • ")
@@ -2967,7 +3035,7 @@ fn draw_main(f: &mut ratatui::Frame, area: Rect, app: &mut App, visible: &[ListR
                     ListItem::new(Line::from(vec![
                         bar,
                         mini_pad,
-                        Span::styled("  ▸  ", Style::default().fg(MINT_2).bg(bg)),
+                        Span::styled(format!(" {:>num_w$}  ", "▸"), Style::default().fg(MINT_2).bg(bg)),
                         Span::styled(
                             pad_w(&c.title, title_w),
                             Style::default().fg(FG).bg(bg).add_modifier(Modifier::BOLD),
@@ -2984,6 +3052,11 @@ fn draw_main(f: &mut ratatui::Frame, area: Rect, app: &mut App, visible: &[ListR
         .collect();
 
     f.render_widget(List::new(items).style(Style::default().bg(BG)), chunks[3]);
+    if let Some((top, thumb)) = scroll_thumb(first, height, visible.len()) {
+        let bar = Rect { x: chunks[3].right() - 1, y: chunks[3].y + top as u16, width: 1, height: thumb as u16 };
+        let lines = vec![Line::from("▐"); thumb];
+        f.render_widget(Paragraph::new(lines).style(Style::default().fg(FG_DIM)), bar);
+    }
 }
 
 fn draw_player_dock(
@@ -2994,7 +3067,6 @@ fn draw_player_dock(
     snap: &PlaybackSnapshot,
 ) {
     let playing = snap.playing && !snap.paused;
-    let paused = snap.playing && snap.paused;
     let w = area.width as usize;
 
     // Row 0: crisp hairline divider with exact ┴ junctions matching vertical borders
@@ -3013,22 +3085,31 @@ fn draw_player_dock(
     let divider = Line::from(Span::styled(div_str, Style::default().fg(LINE_COL).bg(DOCK_BG)));
 
     // Row 1: Now playing + live 3-band equalizer on left, pills + hover-scrollable volume on right
-    let eq = eq_inline(playing, paused, snap.eq);
+    let eq = eq_inline(playing, snap.eq);
     let (now_title, now_artist) = app
         .current
         .as_ref()
         .map(|t| (t.title.as_str(), t.artist.as_str()))
         .unwrap_or((t("Nothing playing"), ""));
 
-    let mut badges = String::new();
-    if app.shuffle {
-        badges.push_str("SHF  ");
-    }
-    match app.repeat {
-        RepeatMode::All => badges.push_str("RPT  "),
-        RepeatMode::One => badges.push_str("RPT1  "),
-        RepeatMode::Off => {}
-    }
+    // Only play or pause where there is no room for all five.
+    let all = w >= 64;
+    let lit = |on: bool| if on { MINT_2 } else { FG_DIM };
+    let controls = [
+        (if all { " ⇄ " } else { "" }, lit(app.shuffle)),
+        (if all { " ◂◂ " } else { "" }, FG_SOFT),
+        (if playing { " ❚❚ " } else { " ▶  " }, FG),
+        (if all { " ▸▸ " } else { "" }, FG_SOFT),
+        (
+            match app.repeat {
+                _ if !all => "",
+                RepeatMode::One => " ↻1 ",
+                _ => " ↻  ",
+            },
+            lit(app.repeat != RepeatMode::Off),
+        ),
+    ];
+    let controls_w: usize = controls.iter().map(|c| c.0.width()).sum::<usize>() + 2;
     let vol_cells = 8usize;
     let vol_filled = if snap.muted {
         0
@@ -3042,7 +3123,18 @@ fn draw_player_dock(
         format!("{:>3}%", snap.volume_pct)
     };
     let vol_part_w = vol_pct.len() + 1 + vol_cells + 2;
-    let right_w = badges.len() + vol_part_w;
+    let right_w = controls_w + vol_part_w;
+    let mut x = area.x + w.saturating_sub(right_w) as u16;
+    for ((label, _), hit) in controls.iter().zip(&mut app.last_controls) {
+        *hit = Rect { x, y: area.y + 1, width: label.width() as u16, height: 1 };
+        x += hit.width;
+    }
+    app.last_volume_bar = Rect {
+        x: area.x + w.saturating_sub(vol_cells + 2) as u16,
+        y: area.y + 1,
+        width: vol_cells as u16,
+        height: 1,
+    };
     app.last_volume_area = Rect {
         x: area.x + (w.saturating_sub(vol_part_w + 3)) as u16,
         y: area.y + 1,
@@ -3083,7 +3175,7 @@ fn draw_player_dock(
         MINT_2
     };
 
-    let line1 = Line::from(vec![
+    let mut line1 = vec![
         Span::styled(
             format!("  {eq}  "),
             Style::default()
@@ -3100,10 +3192,12 @@ fn draw_player_dock(
         ),
         Span::styled(format!("{sep}{a_trunc}"), Style::default().fg(FG_SOFT).bg(DOCK_BG)),
         Span::styled(" ".repeat(gap), Style::default().bg(DOCK_BG)),
-        Span::styled(badges, Style::default().fg(WARN).bg(DOCK_BG).add_modifier(Modifier::BOLD)),
-        Span::styled(format!("{vol_pct} "), Style::default().fg(vol_txt_col).bg(DOCK_BG)),
-        Span::styled("█".repeat(vol_filled), Style::default().fg(vol_bar_col).bg(DOCK_BG)),
-        Span::styled("█".repeat(vol_cells - vol_filled), Style::default().fg(TRACK_COL).bg(DOCK_BG)),
+    ];
+    line1.extend(controls.map(|(label, col)| Span::styled(label, Style::default().fg(col).bg(DOCK_BG))));
+    line1.extend([
+        Span::styled(format!("  {vol_pct} "), Style::default().fg(vol_txt_col).bg(DOCK_BG)),
+        Span::styled("━".repeat(vol_filled), Style::default().fg(vol_bar_col).bg(DOCK_BG)),
+        Span::styled("━".repeat(vol_cells - vol_filled), Style::default().fg(TRACK_COL).bg(DOCK_BG)),
         Span::styled("  ", Style::default().bg(DOCK_BG)),
     ]);
 
@@ -3121,7 +3215,7 @@ fn draw_player_dock(
     line2.extend(bar_spans(snap.position_secs, snap.duration_secs, bar_w, MINT_2, DOCK_BG));
     line2.push(Span::styled(format!("  {right_t}  "), Style::default().fg(FG_DIM).bg(DOCK_BG)));
 
-    let dock = Paragraph::new(vec![divider, line1, Line::from(line2)]).style(Style::default().bg(DOCK_BG));
+    let dock = Paragraph::new(vec![divider, Line::from(line1), Line::from(line2)]).style(Style::default().bg(DOCK_BG));
     f.render_widget(dock, area);
 }
 
@@ -3179,7 +3273,7 @@ fn clear_clipboard() {
 }
 
 fn draw_help(f: &mut ratatui::Frame, area: Rect) {
-    let pw = 62.min(area.width);
+    let pw = 68.min(area.width);
     let ph = 17.min(area.height);
     let popup = Rect {
         x: area.width.saturating_sub(pw) / 2,
@@ -3191,7 +3285,7 @@ fn draw_help(f: &mut ratatui::Frame, area: Rect) {
     let row = |k1: &'static str, d1: &'static str, k2: &'static str, d2: &'static str| {
         Line::from(vec![
             Span::styled(format!("  {k1:<10}"), Style::default().fg(MINT_2).add_modifier(Modifier::BOLD)),
-            Span::styled(format!("{d1:<18}"), Style::default().fg(FG_SOFT)),
+            Span::styled(format!("{d1:<22}"), Style::default().fg(FG_SOFT)),
             Span::styled(format!("{k2:<10}"), Style::default().fg(MINT_2).add_modifier(Modifier::BOLD)),
             Span::styled(d2, Style::default().fg(FG_SOFT)),
         ])
@@ -3209,7 +3303,7 @@ fn draw_help(f: &mut ratatui::Frame, area: Rect) {
         row("[ / ]", t("Scroll lyrics"), "L", t("Refresh view")),
         row("K / ⚷", t("Sign in / Account"), "q", t("Quit")),
         row("F / ♥", t("Like / Unlike"), "P / R", t("Play / Shuffle all")),
-        row("x / C", t("Forget searches"), "", ""),
+        row("x / C", t("Forget searches"), "PgUp/PgDn", t("Page up / down")),
         Line::from(""),
         Line::from(Span::styled(t("  Press any key to close"), Style::default().fg(FG_DIM))),
     ])
@@ -3501,7 +3595,7 @@ fn draw_login_modal(f: &mut ratatui::Frame, area: Rect, app: &mut App) {
             .border_type(BorderType::Rounded)
             .border_style(Style::default().fg(MINT_2))
             .title(Span::styled(
-                " ⚷ Sign In to YouTube Music (Zero WebView) ",
+                t(" ⚷ Sign in to YouTube Music "),
                 Style::default().fg(FG).add_modifier(Modifier::BOLD),
             )),
     );
@@ -3527,6 +3621,10 @@ pub fn run() -> io::Result<()> {
             }
             let snap = app.audio.snapshot();
             let active_anim = (snap.playing && !snap.paused) || app.busy;
+            if app.message_expired() {
+                app.show_count();
+                needs_draw = true;
+            }
             if needs_draw || active_anim {
                 needs_draw = false;
                 if app.needs_sixel_clear {
@@ -3903,6 +4001,7 @@ pub fn run() -> io::Result<()> {
                                 app.switch_source(SOURCES[i]);
                             }
                             KeyCode::Char('S') => {
+                                app.filter_text.clear();
                                 app.input_mode = InputMode::Search;
                                 app.recent_picked = false;
                             }
@@ -3926,7 +4025,11 @@ pub fn run() -> io::Result<()> {
                                 app.lyrics_auto_scroll = false;
                             }
                             KeyCode::Esc | KeyCode::Backspace | KeyCode::Char('h') => {
-                                if app.sub_view.take().is_some() {
+                                if !app.filter_text.is_empty() {
+                                    app.filter_text.clear();
+                                    app.list_state.select((app.shown_len() > 0).then_some(0));
+                                    app.needs_sixel_clear = !app.kitty_gfx;
+                                } else if app.sub_view.take().is_some() {
                                     app.open_seq += 1;
                                     app.show_count();
                                     app.list_state.select(Some(0));
@@ -3935,8 +4038,10 @@ pub fn run() -> io::Result<()> {
                             }
                             KeyCode::Char('j') | KeyCode::Down => app.move_sel(1),
                             KeyCode::Char('k') | KeyCode::Up => app.move_sel(-1),
-                            KeyCode::Char('g') => app.list_state.select((app.shown_len() > 0).then_some(0)),
-                            KeyCode::Char('G') => {
+                            KeyCode::PageDown => app.move_sel(app.last_list_area.height.max(2) as isize - 1),
+                            KeyCode::PageUp => app.move_sel(1 - app.last_list_area.height.max(2) as isize),
+                            KeyCode::Char('g') | KeyCode::Home => app.list_state.select((app.shown_len() > 0).then_some(0)),
+                            KeyCode::Char('G') | KeyCode::End => {
                                 app.list_state.select(app.shown_len().checked_sub(1));
                                 app.last_view = None;
                             }
@@ -3976,13 +4081,7 @@ pub fn run() -> io::Result<()> {
                             KeyCode::Char('s') => app.toggle_shuffle(),
                             KeyCode::Char('P') => app.play_all(false),
                             KeyCode::Char('R') => app.play_all(true),
-                            KeyCode::Char('r') => {
-                                app.repeat = match app.repeat {
-                                    RepeatMode::Off => RepeatMode::All,
-                                    RepeatMode::All => RepeatMode::One,
-                                    RepeatMode::One => RepeatMode::Off,
-                                };
-                            }
+                            KeyCode::Char('r') => app.cycle_repeat(),
                             KeyCode::Char('L') => app.load_source(app.source, true),
                             KeyCode::Char('d') => app.download_selected(),
                             KeyCode::Char('K') => app.open_login_modal(),
@@ -4070,6 +4169,11 @@ pub fn run() -> io::Result<()> {
                                 app.move_sel(-3);
                             }
                         }
+                        MouseEventKind::Down(MouseButton::Left) | MouseEventKind::Drag(MouseButton::Left)
+                            if app.over_scroll_bar(me.column, me.row, visible.len()) =>
+                        {
+                            app.scroll_to(me.row);
+                        }
                         MouseEventKind::Down(MouseButton::Left) => {
                             let pa = app.last_progress_area;
                             let la = app.last_list_area;
@@ -4113,6 +4217,15 @@ pub fn run() -> io::Result<()> {
                                 }
                             } else if over_auth {
                                 app.open_login_modal();
+                            } else if let Some(i) =
+                                app.last_controls.iter().position(|c| c.contains((me.column, me.row).into()))
+                            {
+                                app.press_control(i);
+                            } else if app.last_volume_bar.contains((me.column, me.row).into()) {
+                                let cell = (me.column - app.last_volume_bar.x + 1) as i32;
+                                let want = cell * 100 / app.last_volume_bar.width as i32;
+                                let now = app.audio.snapshot().volume_pct as i32;
+                                save_volume_pct(app.audio.adjust_volume(want - now));
                             } else if app.last_like_area.contains((me.column, me.row).into()) {
                                 app.toggle_like();
                             } else if app.last_play_all_area.contains((me.column, me.row).into()) {
@@ -4133,6 +4246,8 @@ pub fn run() -> io::Result<()> {
                                 let clicked = app.list_state.offset() + (me.row - la.y) as usize;
                                 if !app.recent_shown().is_empty() {
                                     app.run_recent(clicked);
+                                } else if visible.is_empty() && app.wants_sign_in() {
+                                    app.open_login_modal();
                                 } else if clicked < visible.len() {
                                     if app.list_state.selected() == Some(clicked) {
                                         app.activate_selected();
@@ -4310,6 +4425,15 @@ mod tests {
     }
 
     #[test]
+    fn the_scroll_bar_reaches_both_ends() {
+        assert_eq!(scroll_thumb(0, 10, 10), None);
+        assert_eq!(scroll_thumb(0, 10, 20), Some((0, 5)));
+        assert_eq!(scroll_thumb(10, 10, 20), Some((5, 5)));
+        assert_eq!(scroll_thumb(1990, 10, 2000), Some((9, 1)));
+        assert_eq!(scroll_thumb(5000, 10, 2000), Some((9, 1)));
+    }
+
+    #[test]
     fn the_first_row_matches_the_list_widget() {
         use ratatui::{buffer::Buffer, widgets::StatefulWidget};
         for len in [1usize, 5, 30] {
@@ -4343,10 +4467,19 @@ mod tests {
         assert!(wrapped.len() >= 2);
         assert!(wrapped.iter().all(|l| l.width() <= 24));
         assert_eq!(wrap_w("   ", 24), vec![""]);
-        assert_eq!(collection_kind("Album • Justice"), "ALBUM");
-        assert_eq!(collection_kind("Single • Onni"), "SNGL");
-        assert_eq!(collection_kind("EP • South Arcade"), "EP");
-        assert_eq!(collection_kind("Lucas • 22 tracks"), "LIST");
+        let kind = |subtitle: &str, id: &str| {
+            collection_kind(&Collection {
+                browse_id: id.to_owned(),
+                title: String::new(),
+                subtitle: subtitle.to_owned(),
+                thumb_url: None,
+            })
+        };
+        assert_eq!(kind("Single • Onni", "MPREb_x"), "Single");
+        assert_eq!(kind("EP • South Arcade", "MPREb_x"), "EP");
+        assert_eq!(kind("Lucas • 22 tracks", "VLPLx"), "Playlist");
+        assert_ne!(kind("2013", "MPREb_x"), "Playlist");
+        assert_ne!(kind("72.1M monthly audience", "UCx"), "Playlist");
         for idx in 0..80 {
             let t = lyrics_target_secs(idx, 258, 80) as u64;
             assert_eq!(lyrics_est_line(t, 258, 80), Some(idx));
@@ -4459,7 +4592,7 @@ mod tests {
         // Suggestions for seq 2 arrive and populate rows.
         assert!(apply_search_found(
             &mut rows, 2, &mut suggested, &mut complete, false, false, 2, true,
-            Ok(vec![mk_track("s1"), mk_track("s2")]), 90, &mut reset_sel, &mut status, &mut clear_busy
+            Ok(vec![mk_track("s1"), mk_track("s2")]), &mut reset_sel, &mut status, &mut clear_busy
         ));
         assert!(reset_sel);
         assert_eq!(suggested, 2);
@@ -4467,14 +4600,14 @@ mod tests {
         // Older suggestion seq 1 is ignored.
         assert!(!apply_search_found(
             &mut rows, 2, &mut suggested, &mut complete, false, false, 1, true,
-            Ok(vec![mk_track("old")]), 120, &mut reset_sel, &mut status, &mut clear_busy
+            Ok(vec![mk_track("old")]), &mut reset_sel, &mut status, &mut clear_busy
         ));
         assert_eq!(rows.len(), 2);
 
         // Full search seq 2 appends new songs BELOW s1/s2 without moving existing rows.
         assert!(apply_search_found(
             &mut rows, 2, &mut suggested, &mut complete, false, false, 2, false,
-            Ok(vec![mk_track("s2"), mk_track("f1")]), 300, &mut reset_sel, &mut status, &mut clear_busy
+            Ok(vec![mk_track("s2"), mk_track("f1")]), &mut reset_sel, &mut status, &mut clear_busy
         ));
         assert!(complete);
         assert!(!reset_sel);
@@ -4491,7 +4624,7 @@ mod tests {
         // Late suggestion arriving after complete results is ignored.
         assert!(!apply_search_found(
             &mut rows, 2, &mut suggested, &mut complete, false, false, 2, true,
-            Ok(vec![mk_track("late")]), 400, &mut reset_sel, &mut status, &mut clear_busy
+            Ok(vec![mk_track("late")]), &mut reset_sel, &mut status, &mut clear_busy
         ));
         assert_eq!(rows.len(), 3);
     }
@@ -4508,6 +4641,8 @@ fn first_row(offset: usize, selected: Option<usize>, height: usize, len: usize) 
 }
 
 const PAGE_ROWS: usize = 1000;
+/// How long a message replaces the count in the header.
+const MESSAGE_TIME: Duration = Duration::from_secs(4);
 const NEAR_END: usize = 15;
 /// Pages queued when a song of a long list is played: about 2,000 songs.
 const QUEUE_PAGES: usize = 20;
@@ -4648,7 +4783,6 @@ fn apply_search_found(
     seq: u64,
     quick: bool,
     result: Result<Vec<ListRow>, String>,
-    ms: u128,
     reset_sel: &mut bool,
     new_status: &mut Option<(String, bool)>,
     clear_busy: &mut bool,
@@ -4664,11 +4798,10 @@ fn apply_search_found(
                 return false;
             }
             *suggested = seq;
-            let count = next_rows.len();
             *rows = next_rows;
             *reset_sel = true;
             *clear_busy = true;
-            *new_status = Some((format!("{count} suggestions · {ms} ms"), false));
+            *new_status = Some((String::new(), false));
             true
         }
         Ok(songs) if seq == cur_seq && !in_sub_view => {
@@ -4691,7 +4824,7 @@ fn apply_search_found(
                     rows.push(s);
                 }
             }
-            *new_status = Some((format!("{} items · {ms} ms", rows.len()), false));
+            *new_status = Some((String::new(), false));
             true
         }
         Err(e) if seq == cur_seq && !quick && !in_sub_view && *suggested != seq => {
