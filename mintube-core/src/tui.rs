@@ -3,7 +3,7 @@ use std::io::{self, Write};
 use std::sync::mpsc::{self, Receiver, Sender};
 use std::sync::{Arc, Mutex};
 use std::thread;
-use std::time::{Duration, Instant};
+use std::time::{Duration, Instant, SystemTime};
 
 use crossterm::event::{
     self, DisableMouseCapture, EnableMouseCapture, Event, KeyCode, KeyEventKind, KeyModifiers,
@@ -161,6 +161,15 @@ enum RepeatMode {
     One,
 }
 
+/// When the sleep timer stops the music.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Sleep {
+    /// Minutes chosen, and the deadline on both clocks: the wall clock also counts the time
+    /// the computer was suspended, the monotonic one cannot be set back.
+    In(u64, SystemTime, Instant),
+    EndOfSong,
+}
+
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum RightTab {
     Lyrics,
@@ -310,6 +319,10 @@ struct App {
     queue: Vec<Track>,
     queue_original: Option<Vec<Track>>,
     queue_idx: Option<usize>,
+    sleep: Option<Sleep>,
+    last_sleep: Rect,
+    /// The current song is loaded but not started: play starts it from the beginning.
+    cued: bool,
     shuffle: bool,
     repeat: RepeatMode,
     consecutive_failures: u32,
@@ -464,6 +477,9 @@ impl App {
             queue: Vec::new(),
             queue_original: None,
             queue_idx: None,
+            sleep: None,
+            last_sleep: Rect::default(),
+            cued: false,
             shuffle: false,
             repeat: RepeatMode::Off,
             consecutive_failures: 0,
@@ -839,10 +855,67 @@ impl App {
             0 => self.toggle_shuffle(),
             1 => self.skip(-1, false),
             2 if self.current.is_none() => self.activate_selected(),
-            2 => self.audio.toggle_pause(),
+            2 => self.play_pause(),
             3 => self.skip(1, false),
             _ => self.cycle_repeat(),
         }
+    }
+
+    fn play_pause(&mut self) {
+        match self.current.clone() {
+            Some(track) if self.cued => self.start_track(track),
+            _ => self.audio.toggle_pause(),
+        }
+    }
+
+    fn step_sleep(&mut self) {
+        self.sleep = next_sleep(self.sleep, SystemTime::now(), Instant::now());
+        let msg = match self.sleep {
+            Some(Sleep::In(mins, ..)) => format!("{} {mins} min", t("Music stops in")),
+            Some(Sleep::EndOfSong) => t("Music stops after this song").to_owned(),
+            None => t("Sleep timer off").to_owned(),
+        };
+        self.set_status(msg, false);
+    }
+
+    fn sleep_label(&self) -> Option<String> {
+        match self.sleep? {
+            Sleep::In(_, wall, mono) => {
+                let left = sleep_left(wall, mono, SystemTime::now(), Instant::now());
+                Some(format!("☾ {}m", minutes_left(left)))
+            }
+            Sleep::EndOfSong => Some(format!("☾ {}", t("end"))),
+        }
+    }
+
+    /// The sleep time is up: stop the music, whatever it is doing.
+    fn stop_for_sleep(&mut self) {
+        let snap = self.audio.snapshot();
+        if snap.playing {
+            self.audio.pause();
+        } else if snap.finished && snap.error.is_none() {
+            self.cue_next();
+        } else if self.current.is_some() {
+            // Still loading, or failed: it must not start by itself.
+            self.cue_current();
+        }
+    }
+
+    /// Makes the next song in the queue the current one without playing it.
+    fn cue_next(&mut self) {
+        if let Some(next) = self.queue_idx.and_then(|_| self.next_queue_index(1)) {
+            let track = self.select_queued(next);
+            self.load_track(track.clone());
+            self.spawn_cover(track.clone());
+            self.spawn_lyrics(track);
+        }
+        self.cue_current();
+    }
+
+    fn cue_current(&mut self) {
+        self.audio.clear();
+        self.cued = true;
+        self.busy = false;
     }
 
     fn signed_in(&self) -> bool {
@@ -1417,7 +1490,8 @@ impl App {
         }
     }
 
-    fn start_track(&mut self, track: Track) {
+    /// Makes `track` the current song and drops whatever was playing.
+    fn load_track(&mut self, track: Track) {
         self.current = Some(track.clone());
         self.ask_like();
         self.lyrics_track_id = Some(track.id.clone());
@@ -1438,7 +1512,12 @@ impl App {
         self.healed_track_id = None;
         self.current_client = None;
         self.playing_cache_path = None;
+        self.cued = false;
         self.audio.stop();
+    }
+
+    fn start_track(&mut self, track: Track) {
+        self.load_track(track.clone());
         let offline = track.local_path.clone().or_else(|| local_download_for(&track.id));
         if let Some(p) = offline {
             self.busy = false;
@@ -1603,6 +1682,11 @@ impl App {
             self.consecutive_failures = 0;
             self.failed_track_id = None;
         }
+        if auto_end && self.sleep == Some(Sleep::EndOfSong) {
+            self.sleep = None;
+            self.cue_next();
+            return;
+        }
         if auto_end && self.repeat == RepeatMode::One {
             if let Some(t) = self.current.clone() {
                 self.start_track(t);
@@ -1612,12 +1696,16 @@ impl App {
         let Some(next) = self.next_queue_index(delta) else {
             return;
         };
-        self.queue_idx = Some(next);
-        if self.source == Source::Queue {
-            self.list_state.select(Some(next));
-        }
-        let track = self.queue[next].clone();
+        let track = self.select_queued(next);
         self.start_track(track);
+    }
+
+    fn select_queued(&mut self, at: usize) -> Track {
+        self.queue_idx = Some(at);
+        if self.source == Source::Queue {
+            self.list_state.select(Some(at));
+        }
+        self.queue[at].clone()
     }
 
     fn queue_selected(&mut self, play_next: bool) {
@@ -1847,7 +1935,7 @@ impl App {
                     result: Ok((entry, api_ms, _)),
                     auto_play: true,
                 } => {
-                    if self.current.as_ref().map(|t| t.id.as_str()) == Some(track.id.as_str()) {
+                    if !self.cued && self.current.as_ref().map(|t| t.id.as_str()) == Some(track.id.as_str()) {
                         self.busy = false;
                         self.current_client = Some(entry.client.clone());
                         self.stream_meta = Some(StreamMeta {
@@ -1862,7 +1950,7 @@ impl App {
                     result: Err(e),
                     auto_play: true,
                 } => {
-                    if self.current.as_ref().map(|t| t.id.as_str()) == Some(track.id.as_str()) {
+                    if !self.cued && self.current.as_ref().map(|t| t.id.as_str()) == Some(track.id.as_str()) {
                         self.handle_track_failure(e);
                     }
                 }
@@ -1918,8 +2006,8 @@ impl App {
                     let snap = self.audio.snapshot();
                     match evt {
                         MediaControlEvent::Play => {
-                            if snap.playing && snap.paused {
-                                self.audio.toggle_pause();
+                            if self.cued || (snap.playing && snap.paused) {
+                                self.play_pause();
                             }
                         }
                         MediaControlEvent::Pause => {
@@ -2151,12 +2239,21 @@ impl App {
             self.spawn_auth_refresh(false);
         }
 
+        if let Some(Sleep::In(_, wall, mono)) = self.sleep {
+            if sleep_left(wall, mono, SystemTime::now(), Instant::now()).is_zero() {
+                self.sleep = None;
+                self.stop_for_sleep();
+                dirty = true;
+            }
+        }
+
         let snap = self.audio.snapshot();
         if snap.error.is_none() && snap.first_audio_ms.is_some() {
             self.consecutive_failures = 0;
         }
         if snap.finished && snap.error.is_none() && self.current.is_some() {
-            if self.repeat == RepeatMode::One
+            if self.sleep == Some(Sleep::EndOfSong)
+                || self.repeat == RepeatMode::One
                 || self.repeat == RepeatMode::All
                 || self
                     .queue_idx
@@ -2164,6 +2261,7 @@ impl App {
                     .unwrap_or(false)
             {
                 self.skip(1, true);
+                dirty = true;
             }
         } else if let Some(err) = snap.error {
             self.handle_track_failure(err);
@@ -3123,12 +3221,25 @@ fn draw_player_dock(
         format!("{:>3}%", snap.volume_pct)
     };
     let vol_part_w = vol_pct.len() + 1 + vol_cells + 2;
-    let right_w = controls_w + vol_part_w;
+    let mut right_w = controls_w + vol_part_w;
     let mut x = area.x + w.saturating_sub(right_w) as u16;
     for ((label, _), hit) in controls.iter().zip(&mut app.last_controls) {
         *hit = Rect { x, y: area.y + 1, width: label.width() as u16, height: 1 };
         x += hit.width;
     }
+    // The sleep timer, left of the buttons; left out where it would squeeze the title.
+    let sleep = app
+        .sleep_label()
+        .map(|s| format!("{s}  "))
+        .filter(|s| w >= right_w + s.width() + 24)
+        .unwrap_or_default();
+    app.last_sleep = Rect {
+        x: area.x + w.saturating_sub(right_w + sleep.width()) as u16,
+        y: area.y + 1,
+        width: sleep.trim_end().width() as u16,
+        height: 1,
+    };
+    right_w += sleep.width();
     app.last_volume_bar = Rect {
         x: area.x + w.saturating_sub(vol_cells + 2) as u16,
         y: area.y + 1,
@@ -3192,6 +3303,7 @@ fn draw_player_dock(
         ),
         Span::styled(format!("{sep}{a_trunc}"), Style::default().fg(FG_SOFT).bg(DOCK_BG)),
         Span::styled(" ".repeat(gap), Style::default().bg(DOCK_BG)),
+        Span::styled(sleep, Style::default().fg(MINT_2).bg(DOCK_BG)),
     ];
     line1.extend(controls.map(|(label, col)| Span::styled(label, Style::default().fg(col).bg(DOCK_BG))));
     line1.extend([
@@ -3274,7 +3386,7 @@ fn clear_clipboard() {
 
 fn draw_help(f: &mut ratatui::Frame, area: Rect) {
     let pw = 68.min(area.width);
-    let ph = 17.min(area.height);
+    let ph = 18.min(area.height);
     let popup = Rect {
         x: area.width.saturating_sub(pw) / 2,
         y: area.height.saturating_sub(ph) / 2,
@@ -3304,6 +3416,7 @@ fn draw_help(f: &mut ratatui::Frame, area: Rect) {
         row("K / ⚷", t("Sign in / Account"), "q", t("Quit")),
         row("F / ♥", t("Like / Unlike"), "P / R", t("Play / Shuffle all")),
         row("x / C", t("Forget searches"), "PgUp/PgDn", t("Page up / down")),
+        row("t", t("Sleep timer"), "", ""),
         Line::from(""),
         Line::from(Span::styled(t("  Press any key to close"), Style::default().fg(FG_DIM))),
     ])
@@ -3615,6 +3728,7 @@ pub fn run() -> io::Result<()> {
     let mut app = App::new();
     let res = (|| -> io::Result<()> {
         let mut needs_draw = true;
+        let mut sleep_shown = None;
         loop {
             if app.handle_bg() {
                 needs_draw = true;
@@ -3623,6 +3737,11 @@ pub fn run() -> io::Result<()> {
             let active_anim = (snap.playing && !snap.paused) || app.busy;
             if app.message_expired() {
                 app.show_count();
+                needs_draw = true;
+            }
+            let sleep_label = app.sleep_label();
+            if sleep_label != sleep_shown {
+                sleep_shown = sleep_label;
                 needs_draw = true;
             }
             if needs_draw || active_anim {
@@ -4046,7 +4165,8 @@ pub fn run() -> io::Result<()> {
                                 app.last_view = None;
                             }
                             KeyCode::Enter | KeyCode::Char('l') => app.activate_selected(),
-                            KeyCode::Char(' ') => app.audio.toggle_pause(),
+                            KeyCode::Char(' ') => app.play_pause(),
+                            KeyCode::Char('t') => app.step_sleep(),
                             KeyCode::Char('n') => app.skip(1, false),
                             KeyCode::Char('p') => app.skip(-1, false),
                             KeyCode::Char('f') => app.audio.seek_relative(5),
@@ -4221,6 +4341,8 @@ pub fn run() -> io::Result<()> {
                                 app.last_controls.iter().position(|c| c.contains((me.column, me.row).into()))
                             {
                                 app.press_control(i);
+                            } else if app.last_sleep.contains((me.column, me.row).into()) {
+                                app.step_sleep();
                             } else if app.last_volume_bar.contains((me.column, me.row).into()) {
                                 let cell = (me.column - app.last_volume_bar.x + 1) as i32;
                                 let want = cell * 100 / app.last_volume_bar.width as i32;
@@ -4323,6 +4445,41 @@ mod tests {
 
     fn page(rows: &[&str], next: Option<&str>) -> Listed {
         Ok((songs(rows), next.map(str::to_owned)))
+    }
+
+    #[test]
+    fn the_sleep_timer_steps_through_every_choice_and_off() {
+        let (wall, mono) = (SystemTime::now(), Instant::now());
+        let mut sleep = None;
+        for mins in [15, 30, 45, 60] {
+            sleep = next_sleep(sleep, wall, mono);
+            let span = Duration::from_secs(mins * 60);
+            assert_eq!(sleep, Some(Sleep::In(mins, wall + span, mono + span)));
+        }
+        sleep = next_sleep(sleep, wall, mono);
+        assert_eq!(sleep, Some(Sleep::EndOfSong));
+        assert_eq!(next_sleep(sleep, wall, mono), None);
+    }
+
+    #[test]
+    fn minutes_left_round_up() {
+        assert_eq!(minutes_left(Duration::from_secs(15 * 60)), 15);
+        assert_eq!(minutes_left(Duration::from_secs(14 * 60 + 1)), 15);
+        assert_eq!(minutes_left(Duration::from_millis(1)), 1);
+        assert_eq!(minutes_left(Duration::ZERO), 0);
+    }
+
+    #[test]
+    fn the_sleep_timer_is_due_when_either_clock_gets_there() {
+        let (wall, mono) = (SystemTime::now(), Instant::now());
+        let (min, hour) = (Duration::from_secs(60), Duration::from_secs(3600));
+        let left = |w, m| sleep_left(wall + hour, mono + hour, wall + w, mono + m);
+        assert_eq!(left(min, min), hour - min);
+        assert!(left(hour, hour).is_zero());
+        // Suspended: only the wall clock moved.
+        assert!(left(hour * 2, min).is_zero());
+        // Wall clock set back.
+        assert!(sleep_left(wall + hour, mono + hour, wall - hour, mono + hour).is_zero());
     }
 
     #[test]
@@ -4757,6 +4914,28 @@ fn extend_queue(
     let mut ahead = queue.split_off(queue_idx.unwrap_or(0).min(queue.len()));
     shuffle_queue_keeping_current_first(&mut ahead, 0, seed);
     queue.append(&mut ahead);
+}
+
+/// Off, 15, 30, 45 and 60 minutes, end of the song, and off again.
+fn next_sleep(current: Option<Sleep>, wall: SystemTime, mono: Instant) -> Option<Sleep> {
+    let mins = match current {
+        None => 15,
+        Some(Sleep::In(mins, ..)) if mins < 60 => mins + 15,
+        Some(Sleep::In(..)) => return Some(Sleep::EndOfSong),
+        Some(Sleep::EndOfSong) => return None,
+    };
+    let span = Duration::from_secs(mins * 60);
+    Some(Sleep::In(mins, wall + span, mono + span))
+}
+
+/// Time to the deadline; zero, which means due, as soon as either clock has reached it.
+fn sleep_left(wall: SystemTime, mono: Instant, now_wall: SystemTime, now_mono: Instant) -> Duration {
+    let by_wall = wall.duration_since(now_wall).unwrap_or_default();
+    by_wall.min(mono.saturating_duration_since(now_mono))
+}
+
+fn minutes_left(left: Duration) -> u64 {
+    left.as_millis().div_ceil(60_000) as u64
 }
 
 fn shuffle_seed() -> u64 {
