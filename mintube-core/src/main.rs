@@ -6,7 +6,6 @@ mod http;
 mod i18n;
 mod img;
 mod innertube;
-mod profiles;
 mod sixel;
 mod tui;
 
@@ -411,7 +410,7 @@ fn main() {
                 meta_ok,
                 cache.web_remix_version.as_deref().unwrap_or("none")
             );
-            match profiles::fetch_and_save_remote_clients(&agent) {
+            match innertube::profiles::fetch_and_save_remote_clients(&agent) {
                 Ok((count, path)) => {
                     println!("Updated {count} client profiles -> {}", path.display());
                 }

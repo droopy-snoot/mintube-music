@@ -8,14 +8,16 @@
 //!   profiles fail. No idle/background network traffic is ever performed.
 
 use std::fs;
+#[cfg(not(target_os = "android"))]
 use std::io::{Read, Write};
 use std::path::PathBuf;
 use std::sync::{OnceLock, RwLock};
 
 use serde::{Deserialize, Serialize};
 
-use crate::innertube::{cache_path, ClientProfile, CLIENTS};
+use super::{cache_path, ClientProfile, CLIENTS};
 
+#[cfg(not(target_os = "android"))]
 pub const CLIENTS_JSON_URL: &str =
     "https://raw.githubusercontent.com/droopy-snoot/mintube-music/main/clients.json";
 pub const MAX_CLIENTS_JSON_BYTES: usize = 16 * 1024;
@@ -235,7 +237,7 @@ pub fn active_clients(live_web_remix_ver: Option<&str>) -> Vec<DynamicClientProf
     list
 }
 
-#[cfg_attr(target_os = "android", allow(dead_code))]
+#[cfg(not(target_os = "android"))]
 fn save_override_atomic(raw: &str) -> Result<PathBuf, String> {
     let path = clients_override_path();
     let is_link = fs::symlink_metadata(&path)
@@ -282,7 +284,7 @@ fn save_override_atomic(raw: &str) -> Result<PathBuf, String> {
 
 /// Fetch the pinned, data-only `clients.json` from the repository, validate it strictly,
 /// save it atomically to `<cache_dir>/clients.json`, and swap it into memory immediately.
-#[cfg_attr(target_os = "android", allow(dead_code))]
+#[cfg(not(target_os = "android"))]
 pub fn fetch_and_save_remote_clients(agent: &crate::http::Client) -> Result<(usize, PathBuf), String> {
     let resp = agent
         .get(CLIENTS_JSON_URL)

@@ -9,6 +9,9 @@ use serde_json::{json, Value};
 
 pub use crate::auth::load_cookie_header;
 
+#[path = "profiles.rs"]
+pub mod profiles;
+
 pub const ORIGIN_YTM: &str = "https://music.youtube.com";
 const ORIGIN_YT: &str = "https://www.youtube.com";
 const PLAYER_URL_YT: &str = "https://www.youtube.com/youtubei/v1/player?prettyPrint=false";
@@ -329,7 +332,7 @@ pub fn load_cache() -> ResolverCache {
         .and_then(|s| serde_json::from_str(&s).ok())
         .unwrap_or_default();
     if let Some(ref ver) = cache.web_remix_version {
-        crate::profiles::set_live_web_remix_version(ver);
+        profiles::set_live_web_remix_version(ver);
     }
     cache
 }
@@ -462,7 +465,7 @@ pub fn extract_client_version_from_html(html: &str) -> Option<String> {
             let start = idx + marker.len();
             if let Some(end) = html[start..].find('"') {
                 let val = &html[start..start + end];
-                if crate::profiles::is_safe_version(val) {
+                if profiles::is_safe_version(val) {
                     return Some(val.to_owned());
                 }
             }
@@ -507,7 +510,7 @@ pub fn refresh_session_metadata(
                 updated = true;
             }
             if let Some(ver) = extract_client_version_from_html(&body) {
-                crate::profiles::set_live_web_remix_version(&ver);
+                profiles::set_live_web_remix_version(&ver);
                 cache.web_remix_version = Some(ver);
                 updated = true;
             }
@@ -534,7 +537,7 @@ pub fn ensure_visitor_data(
     refresh_session_metadata(agent, cache, cookie, false)
 }
 
-fn build_client_json_dyn(profile: &crate::profiles::DynamicClientProfile, visitor_data: Option<&str>) -> Value {
+fn build_client_json_dyn(profile: &profiles::DynamicClientProfile, visitor_data: Option<&str>) -> Value {
     let mut client = json!({
         "clientName": profile.name,
         "clientVersion": profile.version,
@@ -554,7 +557,7 @@ fn build_client_json_dyn(profile: &crate::profiles::DynamicClientProfile, visito
 }
 
 fn build_client_json(profile: ClientProfile, visitor_data: Option<&str>) -> Value {
-    build_client_json_dyn(&crate::profiles::DynamicClientProfile::from(profile), visitor_data)
+    build_client_json_dyn(&profiles::DynamicClientProfile::from(profile), visitor_data)
 }
 
 fn pick_best_pure_rust_audio(resp: &Value) -> Option<(i64, String, Option<u64>, Option<String>)> {
@@ -629,7 +632,7 @@ pub fn probe_client(
     verify_range: bool,
     segmented: bool,
 ) -> ProbeOutcome {
-    let dyn_p = crate::profiles::DynamicClientProfile::from(profile);
+    let dyn_p = profiles::DynamicClientProfile::from(profile);
     let out = probe_client_dyn(agent, &dyn_p, video_id, visitor_data, cookie, verify_range, segmented);
     ProbeOutcome {
         client: profile.key,
@@ -646,7 +649,7 @@ pub fn probe_client(
 
 pub fn probe_client_dyn(
     agent: &crate::http::Client,
-    profile: &crate::profiles::DynamicClientProfile,
+    profile: &profiles::DynamicClientProfile,
     video_id: &str,
     visitor_data: Option<&str>,
     cookie: Option<&str>,
@@ -888,11 +891,11 @@ pub fn probe_client_dyn(
 /// cooled-down. Cooled-down profiles stay last so `resolve_track` never deadlocks if all clients
 /// tripped a transient error.
 fn rank_clients(
-    profiles: Vec<crate::profiles::DynamicClientProfile>,
+    profiles: Vec<profiles::DynamicClientProfile>,
     health: &HashMap<String, ClientHealth>,
     now: i64,
-) -> Vec<(crate::profiles::DynamicClientProfile, bool)> {
-    let mut ranked: Vec<(u8, std::cmp::Reverse<i64>, usize, crate::profiles::DynamicClientProfile, bool)> = profiles
+) -> Vec<(profiles::DynamicClientProfile, bool)> {
+    let mut ranked: Vec<(u8, std::cmp::Reverse<i64>, usize, profiles::DynamicClientProfile, bool)> = profiles
         .into_iter()
         .enumerate()
         .map(|(orig_idx, p)| {
@@ -938,7 +941,7 @@ fn try_clients_pass(
     now: i64,
     last_status: &mut String,
 ) -> Option<ResolveResult> {
-    let profiles = crate::profiles::active_clients(cache.web_remix_version.as_deref());
+    let profiles = profiles::active_clients(cache.web_remix_version.as_deref());
     let ordered = rank_clients(profiles, &cache.health, now);
     for (profile, on_cooldown) in ordered {
         if on_cooldown && !include_cooled_down {
@@ -1047,7 +1050,7 @@ pub fn resolve_track_excluding(
     if now - cache.last_remote_heal_unix >= REMOTE_HEAL_MIN_INTERVAL_SECS {
         cache.last_remote_heal_unix = now;
         save_cache(cache);
-        if crate::profiles::fetch_and_save_remote_clients(agent).is_ok() {
+        if profiles::fetch_and_save_remote_clients(agent).is_ok() {
             if let Some(res) = try_clients_pass(
                 agent, cache, video_id, cookie, None, true, segmented, now, &mut last_status,
             ) {
@@ -1067,7 +1070,7 @@ pub fn resolve_segmented(
     video_id: &str,
     cookie: Option<&str>,
 ) -> Result<CachedUrl, String> {
-    crate::profiles::active_clients(None)
+    profiles::active_clients(None)
         .iter()
         .filter_map(|p| probe_client_dyn(agent, p, video_id, visitor_data, cookie, false, true).cached)
         .find(|entry| entry.hls_url.is_some())
@@ -1127,7 +1130,7 @@ pub fn run_doctor(
         .map(|v| !v.is_empty())
         .unwrap_or(false);
 
-    let profiles = crate::profiles::active_clients(live_ver.as_deref());
+    let profiles = profiles::active_clients(live_ver.as_deref());
     let mut clients = Vec::with_capacity(profiles.len());
     for p in profiles {
         let out = probe_client_dyn(agent, &p, track_id, vd.as_deref(), cookie, true, true);
@@ -1567,7 +1570,7 @@ fn send_ytm_once(
     cookie: Option<&str>,
 ) -> Result<(u16, crate::http::Response), String> {
     let profile = CLIENTS[3]; // WEB_REMIX
-    let live_ver = crate::profiles::live_web_remix_version();
+    let live_ver = profiles::live_web_remix_version();
     let client_ver = live_ver.as_deref().unwrap_or(profile.version);
     let mut payload = body.clone();
     if let Some(c) = payload.pointer_mut("/context/client") {
@@ -2528,7 +2531,7 @@ mod tests {
 
     #[test]
     fn ranks_clients_healthy_first_and_never_drops_cooled_down() {
-        let mk = |key: &str| crate::profiles::DynamicClientProfile {
+        let mk = |key: &str| profiles::DynamicClientProfile {
             key: key.to_owned(),
             name: "VISIONOS".to_owned(),
             client_id: "101".to_owned(),
