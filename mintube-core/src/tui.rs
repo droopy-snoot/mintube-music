@@ -33,11 +33,11 @@ use crate::bar::BarHandle;
 use crate::browser_login::open_incognito_music;
 use crate::img::decode_to_square_rgba;
 use crate::innertube::{
-    download_track, ensure_visitor_data, fetch_browse_rows, fetch_cover_bytes,
+    cached_audio_for, download_track, ensure_visitor_data, fetch_browse_rows, fetch_cover_bytes,
     fetch_lyrics_data, fetch_mini_cover_bytes, fetch_radio, list_local_downloads, load_cache,
     load_cookie_header, load_volume_pct, local_download_for, make_agent, resolve_track,
-    save_volume_pct, search_songs, CachedUrl, ListRow, LyricLine, LyricsData, ResolverCache, Track,
-    CLIENTS,
+    save_volume_pct, search_songs, tidy_audio_cache, CachedUrl, ListRow, LyricLine, LyricsData,
+    ResolverCache, Track, CLIENTS,
 };
 use crate::sixel::{
     compute_art_geometry, compute_mini_side_px, encode_kitty, encode_sixel, encode_sixel_mini,
@@ -260,6 +260,7 @@ struct App {
     repeat: RepeatMode,
     consecutive_failures: u32,
     failed_track_id: Option<String>,
+    playing_cache_path: Option<std::path::PathBuf>,
     list_state: ListState,
     current: Option<Track>,
     stream_meta: Option<StreamMeta>,
@@ -291,6 +292,7 @@ struct App {
 
 impl App {
     fn new() -> Self {
+        tidy_audio_cache();
         let (tx, rx) = mpsc::channel();
         // Single background worker fetches tiny 64px thumbs so scrolling never spawns thread storms.
         let (mini_tx, mini_rx) = mpsc::channel::<(String, Option<String>)>();
@@ -384,6 +386,7 @@ impl App {
             repeat: RepeatMode::Off,
             consecutive_failures: 0,
             failed_track_id: None,
+            playing_cache_path: None,
             list_state,
             current: None,
             stream_meta: None,
@@ -928,9 +931,10 @@ impl App {
         self.bar.set_title(&bar_title);
 
         self.failed_track_id = None;
+        self.playing_cache_path = None;
         self.audio.stop();
-        let local = track.local_path.clone().or_else(|| local_download_for(&track.id));
-        if let Some(p) = local {
+        let offline = track.local_path.clone().or_else(|| local_download_for(&track.id));
+        if let Some(p) = offline {
             self.busy = false;
             self.stream_meta = Some(StreamMeta {
                 itag: 0,
@@ -939,6 +943,16 @@ impl App {
             });
             self.set_status("Playing offline", false);
             self.audio.play_local(p);
+        } else if let Some(cached_path) = cached_audio_for(&track.id) {
+            self.busy = false;
+            self.playing_cache_path = Some(cached_path.clone());
+            self.stream_meta = Some(StreamMeta {
+                itag: 0,
+                api_ms: 0,
+                cached: true,
+            });
+            self.set_status("Cached · disk", false);
+            self.audio.play_local(cached_path);
         } else {
             self.busy = true;
             self.set_status("Resolving…", false);
@@ -1025,6 +1039,14 @@ impl App {
         let cur_id = self.current.as_ref().map(|t| t.id.clone());
         if cur_id.is_some() && self.failed_track_id == cur_id {
             return;
+        }
+        // Corrupt disk cache entry? Delete it and retry once over the network.
+        if let Some(bad_cache) = self.playing_cache_path.take() {
+            let _ = std::fs::remove_file(bad_cache);
+            if let Some(t) = self.current.clone() {
+                self.start_track(t);
+                return;
+            }
         }
         self.failed_track_id = cur_id;
         self.busy = false;
@@ -1267,7 +1289,7 @@ impl App {
                             },
                             false,
                         );
-                        self.audio.play(entry, api_ms);
+                        self.audio.play_with_cache(track.id, entry, api_ms);
                     }
                 }
                 BgEvent::Resolved {
