@@ -50,4 +50,10 @@
     <string name="recent">Recent searches</string>
     <string name="clear">Clear</string>
     <string name="forget">Remove</string>
+    <string name="sleep">Sleep timer</string>
+    <string name="sleep_song">At the end of this song</string>
+    <string name="sleep_off">Turn off</string>
+    <string name="sleep_left">Turn off (%s min left)</string>
+    <string name="sleep_in">Music stops in %s min</string>
+    <string name="sleep_after">Music stops after this song</string>
 </resources>

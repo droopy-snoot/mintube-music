@@ -82,6 +82,14 @@ fn fingerprint(queue: &[Track], original: &Option<Vec<Track>>) -> u64 {
     h.finish()
 }
 
+/// When the music stops by itself.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub enum Sleep {
+    /// Milliseconds since the phone started, counting deep sleep.
+    At(i64),
+    SongEnd,
+}
+
 /// Keeps the CPU up, with a hard timeout, only while a song is being fetched or started.
 pub struct Awake;
 static AWAKE: Mutex<(u32, Option<Global>)> = Mutex::new((0, None));
@@ -182,6 +190,8 @@ pub struct Player {
     pub list: u64,
     /// Fingerprint of the queue on disk.
     saved: Option<u64>,
+    sleep: Option<Sleep>,
+    alarm: Option<Global>,
 }
 
 impl Player {
@@ -208,6 +218,8 @@ impl Player {
             dirty: false,
             list: 0,
             saved: None,
+            sleep: None,
+            alarm: None,
         }
     }
 
@@ -403,10 +415,15 @@ impl Player {
         }
     }
 
+    /// The song to have ready: none if the music stops after this one.
+    fn upcoming(&self) -> Option<usize> {
+        if self.sleep == Some(Sleep::SongEnd) { None } else { self.after(false) }
+    }
+
     /// Re-check that the preloaded song is still the right one.
     fn queue_changed(&mut self, env: Env) {
         self.dirty = true;
-        let after = self.after(false);
+        let after = self.upcoming();
         let expected = after.map(|i| self.queue[i].id.clone());
         if let Some(n) = &mut self.next {
             if Some(&n.fetch.id) == expected.as_ref() {
@@ -527,6 +544,9 @@ impl Player {
         self.cur = None;
         self.starting = None;
         self.dirty = true;
+        if self.sleep.is_some() {
+            self.set_sleep(env, None);
+        }
         cancel(Timer::Idle);
         self.watch_noisy(env, false);
         if let Some(f) = self.focus.take() {
@@ -547,6 +567,66 @@ impl Player {
         self.foreground = false;
     }
 
+    // ---- Sleep timer ----
+
+    pub fn sleeping(&self) -> Option<Sleep> {
+        self.sleep
+    }
+
+    /// Whole minutes until the music stops, rounded up.
+    pub fn sleep_minutes(&self, env: Env) -> Option<i64> {
+        match self.sleep {
+            Some(Sleep::At(at)) => Some(((at - uptime(env)).max(0) + 59_999) / 60_000),
+            _ => None,
+        }
+    }
+
+    pub fn sleep_in(&mut self, env: Env, minutes: i64) {
+        self.set_sleep(env, Some(Sleep::At(uptime(env) + minutes * 60_000)));
+    }
+
+    pub fn set_sleep(&mut self, env: Env, sleep: Option<Sleep>) {
+        let none: Obj = std::ptr::null_mut();
+        let alarms = system_service(env, "alarm");
+        if let Some(old) = self.alarm.take() {
+            call!(env, alarms, "android/app/AlarmManager.cancel(Landroid/app/AlarmManager$OnAlarmListener;)V", &old);
+        }
+        cancel(Timer::Sleep);
+        // Two clocks, as either can be late: the timer stands still while the processor sleeps, and
+        // the system holds alarms back once the phone has lain still for long. An alarm with a
+        // listener instead of an intent needs no permission.
+        if let Some(Sleep::At(at)) = sleep {
+            later(Timer::Sleep, at - uptime(env));
+            let on = env.own("On", 0);
+            const ELAPSED_REALTIME_WAKEUP: i32 = 2;
+            call!(
+                env,
+                alarms,
+                "android/app/AlarmManager.setExact(IJLjava/lang/String;Landroid/app/AlarmManager$OnAlarmListener;Landroid/os/Handler;)V",
+                ELAPSED_REALTIME_WAKEUP,
+                at,
+                env.str("mintube:sleep"),
+                on,
+                none
+            );
+            self.alarm = Some(env.global(on));
+        }
+        self.sleep = sleep;
+        self.queue_changed(env);
+    }
+
+    fn sleep_is_due(&self, env: Env) -> bool {
+        matches!(self.sleep, Some(Sleep::At(at)) if uptime(env) >= at)
+    }
+
+    pub fn on_sleep(&mut self, env: Env) {
+        if self.sleep_is_due(env) {
+            self.set_sleep(env, None);
+            self.resume_focus = false; // Nor start again after a call.
+            self.pause(env);
+        }
+    }
+
     // ---- Loading ----
 
     /// Fetch the following song. Only runs once the current one is fully on disk.
@@ -554,7 +634,7 @@ impl Player {
         if self.next.is_some() || !self.cur.as_ref().is_some_and(|c| c.fetch.is_done()) {
             return;
         }
-        let Some(pos) = self.after(false) else { return };
+        let Some(pos) = self.upcoming() else { return };
         self.serial += 1;
         self.next = Some(Deck::new(pos, Fetch::start(&self.queue[pos].id), self.serial));
     }
@@ -634,6 +714,21 @@ impl Player {
             toast(env, &text(env, string::LOAD_FAILED));
             return self.pause(env);
         }
+        if self.sleep == Some(Sleep::SongEnd) {
+            let next = self.after(true);
+            self.pause(env);
+            match next {
+                // Play continues with the following song.
+                Some(n) => {
+                    self.next = None;
+                    self.cur = None;
+                    self.pos = n;
+                    self.resume_at = 0;
+                }
+                None => self.seek(env, 0),
+            }
+            return self.set_sleep(env, None);
+        }
         if self.next.as_ref().is_some_and(|d| d.prepared) {
             let next = self.next.take().unwrap();
             self.pos = next.pos;
@@ -651,6 +746,8 @@ impl Player {
             self.pause(env);
             self.seek(env, 0);
         }
+        // In case both clocks are late.
+        self.on_sleep(env);
     }
 
     pub fn on_error(&mut self, env: Env, serial: i32) {
@@ -1115,6 +1212,11 @@ fn like_button(p: &Player) -> Option<(i32, i32)> {
     } else {
         (drawable::IC_LIKE, string::LIKE)
     })
+}
+
+/// Milliseconds since the phone started, counting deep sleep.
+fn uptime(env: Env) -> i64 {
+    call_static!(env, "android/os/SystemClock.elapsedRealtime()J").long()
 }
 
 /// A number below `n`.
