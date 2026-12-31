@@ -87,6 +87,7 @@
                 android:maxLines="2"
                 android:textColor="@color/text"
                 android:textSize="20sp" />
+            <TextView android:id="@+id/head_clear" style="@style/Tab" android:text="@string/clear" android:textColor="@color/accent" />
             <ImageButton android:id="@+id/head_shuffle" style="@style/Icon" android:src="@drawable/ic_shuffle" android:contentDescription="@string/shuffle" />
             <ImageButton android:id="@+id/head_play" style="@style/Icon" android:src="@drawable/ic_play" android:contentDescription="@string/play_all" android:tint="@color/accent" />
         </LinearLayout>

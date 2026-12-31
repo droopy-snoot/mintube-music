@@ -58,6 +58,7 @@ pub const CLASSES: &[Class] = &[
             "android/widget/TextView$OnEditorActionListener",
             "android/widget/PopupMenu$OnMenuItemClickListener",
             "android/text/TextWatcher",
+            "android/view/View$OnTouchListener",
             "android/widget/SeekBar$OnSeekBarChangeListener",
             "android/media/MediaPlayer$OnPreparedListener",
             "android/media/MediaPlayer$OnCompletionListener",
@@ -69,6 +70,7 @@ pub const CLASSES: &[Class] = &[
         methods: &[
             ("run", "()V"),
             ("onClick", "(Landroid/view/View;)V"),
+            ("onTouch", "(Landroid/view/View;Landroid/view/MotionEvent;)Z"),
             ("onItemClick", "(Landroid/widget/AdapterView;Landroid/view/View;IJ)V"),
             ("onItemLongClick", "(Landroid/widget/AdapterView;Landroid/view/View;IJ)Z"),
             ("onEditorAction", "(Landroid/widget/TextView;ILandroid/view/KeyEvent;)Z"),
