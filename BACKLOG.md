@@ -51,8 +51,8 @@ What the Android app does and the desktop app does not yet, checked against `mai
 - [x] **Shuffle without repeats** (#11).
 - [x] **Skip songs that fail** (#13).
 - [ ] **Gapless playback.** Desktop only looks up the next song's link; Android downloads the song and hands it to the player before the current one ends. (M)
-- [ ] **Replay from disk.** Android keeps the last 256 MB of played songs, so repeats need no network. Desktop streams them again. (M)
-- [ ] **Remove one song from the queue.** Desktop can only clear all of it. (S)
+- [x] **Replay from disk.** 256 MB LRU audio cache under `<cache_dir>/audio-cache/` (#15).
+- [x] **Remove one song from the queue** with `x` or `Delete` (#14).
 - [ ] **Portuguese interface.** (M)
 
 ## Engineering

@@ -18,7 +18,10 @@ use symphonia::core::meta::MetadataOptions;
 use symphonia::core::probe::Hint;
 use symphonia::core::units::Time;
 
-use crate::innertube::{fetch_hls_segments, strip_id3v2, CachedUrl};
+use crate::innertube::{
+    audio_cache_dir, audio_cache_part_path, cached_audio_for, commit_audio_cache_part,
+    fetch_hls_segments, strip_id3v2, CachedUrl,
+};
 
 const FIRST_CHUNK_BYTES: u64 = 64 * 1024;
 const NEXT_CHUNK_BYTES: u64 = 256 * 1024;
@@ -293,9 +296,19 @@ impl AudioEngine {
     }
 
     pub fn play(&mut self, stream: CachedUrl, resolve_ms: u128) {
+        self.play_inner(None, stream, resolve_ms);
+    }
+
+    pub fn play_with_cache(&mut self, track_id: String, stream: CachedUrl, resolve_ms: u128) {
+        self.play_inner(Some(track_id), stream, resolve_ms);
+    }
+
+    fn play_inner(&mut self, cache_track_id: Option<String>, stream: CachedUrl, resolve_ms: u128) {
         let (cancel, shared) = self.reset_shared();
         let handle = thread::spawn(move || {
-            if let Err(err) = run_remote_playback(stream, resolve_ms, cancel, Arc::clone(&shared)) {
+            if let Err(err) =
+                run_remote_playback(cache_track_id, stream, resolve_ms, cancel, Arc::clone(&shared))
+            {
                 *shared.error.lock().unwrap_or_else(|e| e.into_inner()) = Some(err);
             }
             shared.finished.store(true, Ordering::Relaxed);
@@ -704,6 +717,7 @@ fn open_default_output(
 }
 
 fn run_remote_playback(
+    cache_track_id: Option<String>,
     stream: CachedUrl,
     resolve_ms: u128,
     cancel: Arc<AtomicBool>,
@@ -711,6 +725,7 @@ fn run_remote_playback(
 ) -> Result<(), String> {
     if let Some(hls_url) = stream.hls_url {
         return run_hls_playback(
+            cache_track_id,
             hls_url,
             stream.user_agent,
             stream.duration_secs,
@@ -763,7 +778,83 @@ struct HlsPrefetchState {
     error: Option<String>,
 }
 
+struct CachePartWriter {
+    track_id: String,
+    part_path: PathBuf,
+    file: Option<File>,
+    next_seg: usize,
+    committed: bool,
+}
+
+impl CachePartWriter {
+    fn open(track_id: String) -> Option<Self> {
+        if cached_audio_for(&track_id).is_some() {
+            return None;
+        }
+        let dir = audio_cache_dir();
+        if std::fs::symlink_metadata(&dir)
+            .map(|m| m.file_type().is_symlink())
+            .unwrap_or(false)
+        {
+            return None;
+        }
+        std::fs::create_dir_all(&dir).ok()?;
+        let part_path = audio_cache_part_path(&track_id)?;
+        let file = File::create(&part_path).ok()?;
+        Some(Self {
+            track_id,
+            part_path,
+            file: Some(file),
+            next_seg: 0,
+            committed: false,
+        })
+    }
+
+    fn write_seg(&mut self, seg_idx: usize, bytes: &[u8]) {
+        use std::io::Write;
+        if seg_idx != self.next_seg {
+            self.abort();
+            return;
+        }
+        let Some(f) = self.file.as_mut() else {
+            return;
+        };
+        if f.write_all(bytes).is_ok() {
+            self.next_seg += 1;
+        } else {
+            self.abort();
+        }
+    }
+
+    fn abort(&mut self) {
+        self.file = None;
+        if !self.committed {
+            let _ = std::fs::remove_file(&self.part_path);
+        }
+    }
+
+    fn commit(mut self, total_segs: usize) {
+        if self.next_seg != total_segs || self.file.is_none() {
+            return;
+        }
+        self.file = None;
+        if commit_audio_cache_part(&self.track_id, "aac", &self.part_path).is_ok() {
+            self.committed = true;
+        }
+    }
+}
+
+impl Drop for CachePartWriter {
+    fn drop(&mut self) {
+        if !self.committed {
+            self.file = None;
+            let _ = std::fs::remove_file(&self.part_path);
+        }
+    }
+}
+
 fn run_hls_playback(
+    cache_track_id: Option<String>,
     hls_url: String,
     user_agent: String,
     duration_secs: Option<u64>,
@@ -906,6 +997,7 @@ fn run_hls_playback(
 
     let mut seg_idx: usize = 0;
     let mut skip_ms: u64 = 0;
+    let mut cache_writer = cache_track_id.and_then(CachePartWriter::open);
 
     let locate_seg = |target_ms: u64| -> (usize, u64) {
         let idx = seg_starts_ms
@@ -924,6 +1016,10 @@ fn run_hls_playback(
             .unwrap_or_else(|e| e.into_inner())
             .take()
         {
+            if let Some(cw) = cache_writer.as_mut() {
+                cw.abort();
+            }
+            cache_writer = None;
             let cur_ms = shared.pos_ms.load(Ordering::Relaxed) as i64;
             let target_ms = (cur_ms + delta * 1000).clamp(0, total_dur_ms as i64) as u64;
             let (ns, nskip) = locate_seg(target_ms);
@@ -974,6 +1070,9 @@ fn run_hls_playback(
             skip_ms = 0;
             continue;
         }
+        if let Some(cw) = cache_writer.as_mut() {
+            cw.write_seg(seg_idx, &seg_bytes);
+        }
 
         let mss = MediaSourceStream::new(Box::new(Cursor::new(seg_bytes)), Default::default());
         let mut hint = Hint::new();
@@ -1004,7 +1103,13 @@ fn run_hls_playback(
         let mut decoded_frames_in_seg: u64 = 0;
         let mut jumped_by_seek = false;
 
-        while !cancel.load(Ordering::Relaxed) {
+        if !cancel.load(Ordering::Relaxed) && seg_idx == segments.len() {
+        if let Some(cw) = cache_writer.take() {
+            cw.commit(segments.len());
+        }
+    }
+
+    while !cancel.load(Ordering::Relaxed) {
             let want_paused = shared.paused.load(Ordering::Relaxed);
             if want_paused != stream_paused {
                 stream_paused = want_paused;
@@ -1168,6 +1273,12 @@ fn run_hls_playback(
         if !jumped_by_seek {
             seg_idx += 1;
             skip_ms = 0;
+        }
+    }
+
+    if !cancel.load(Ordering::Relaxed) && seg_idx == segments.len() {
+        if let Some(cw) = cache_writer.take() {
+            cw.commit(segments.len());
         }
     }
 

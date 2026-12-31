@@ -1,7 +1,7 @@
 use std::collections::HashMap;
 use std::fs;
 use std::io::{Read, Write};
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::time::{Instant, SystemTime, UNIX_EPOCH};
 
 use serde::{Deserialize, Serialize};
@@ -990,6 +990,132 @@ pub fn list_local_downloads() -> Vec<ListRow> {
     out
 }
 
+pub const AUDIO_CACHE_MAX_BYTES: u64 = 256 * 1024 * 1024;
+
+pub fn audio_cache_dir() -> PathBuf {
+    cache_path().with_file_name("audio-cache")
+}
+
+pub fn audio_cache_part_path(id: &str) -> Option<PathBuf> {
+    if !is_safe_track_id(id) {
+        return None;
+    }
+    let dir = audio_cache_dir();
+    let pid = std::process::id();
+    let now = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_nanos())
+        .unwrap_or(0);
+    Some(dir.join(format!("{id}.{pid}.{now}.part")))
+}
+
+/// Complete cached copy of a previously played song, bumping mtime for LRU eviction.
+pub fn cached_audio_for(id: &str) -> Option<PathBuf> {
+    if !is_safe_track_id(id) {
+        return None;
+    }
+    let dir = audio_cache_dir();
+    for ext in ["aac", "m4a"] {
+        let p = dir.join(format!("{id}.{ext}"));
+        let is_symlink = fs::symlink_metadata(&p)
+            .map(|m| m.file_type().is_symlink())
+            .unwrap_or(true);
+        if is_symlink {
+            continue;
+        }
+        let Ok(meta) = fs::metadata(&p) else {
+            continue;
+        };
+        if meta.is_file() && meta.len() > 0 {
+            if let Ok(f) = fs::File::options().append(true).open(&p) {
+                let _ = f.set_modified(std::time::SystemTime::now());
+            }
+            return Some(p);
+        }
+    }
+    None
+}
+
+/// Commit a completed temporary `.part` file into the 256 MB LRU audio cache.
+pub fn commit_audio_cache_part(id: &str, ext: &str, tmp: &Path) -> Result<PathBuf, String> {
+    if !is_safe_track_id(id) || !matches!(ext, "aac" | "m4a") {
+        return Err("invalid cache track id or extension".to_owned());
+    }
+    let dir = audio_cache_dir();
+    let dir_is_symlink = fs::symlink_metadata(&dir)
+        .map(|m| m.file_type().is_symlink())
+        .unwrap_or(false);
+    if dir_is_symlink {
+        return Err("refusing to write symlinked audio cache dir".to_owned());
+    }
+    fs::create_dir_all(&dir).map_err(|e| format!("cache mkdir failed: {e}"))?;
+    let dst = dir.join(format!("{id}.{ext}"));
+    let dst_is_symlink = fs::symlink_metadata(&dst)
+        .map(|m| m.file_type().is_symlink())
+        .unwrap_or(false);
+    if dst_is_symlink {
+        return Err("refusing to overwrite symlinked audio cache file".to_owned());
+    }
+    fs::File::open(tmp)
+        .and_then(|f| f.sync_all())
+        .map_err(|e| format!("cache sync failed: {e}"))?;
+    fs::rename(tmp, &dst).map_err(|e| format!("cache rename failed: {e}"))?;
+    evict_audio_cache_in(&dir, AUDIO_CACHE_MAX_BYTES);
+    Ok(dst)
+}
+
+/// Remove orphaned `.part` files and enforce the LRU byte cap inside `dir`.
+pub fn evict_audio_cache_in(dir: &Path, limit: u64) {
+    let Ok(rd) = fs::read_dir(dir) else {
+        return;
+    };
+    let mut files: Vec<(std::time::SystemTime, u64, PathBuf)> = Vec::new();
+    for entry in rd.flatten() {
+        let p = entry.path();
+        let is_symlink = fs::symlink_metadata(&p)
+            .map(|m| m.file_type().is_symlink())
+            .unwrap_or(true);
+        if is_symlink {
+            continue;
+        }
+        let Ok(m) = fs::metadata(&p) else {
+            continue;
+        };
+        if !m.is_file() {
+            continue;
+        }
+        if let (Ok(modified), len) = (m.modified(), m.len()) {
+            files.push((modified, len, p));
+        }
+    }
+    let mut total: u64 = files.iter().map(|f| f.1).sum();
+    files.sort_by_key(|f| f.0);
+    for (_, len, path) in files {
+        if total <= limit {
+            break;
+        }
+        if fs::remove_file(path).is_ok() {
+            total = total.saturating_sub(len);
+        }
+    }
+}
+
+/// Once per process start: remove interrupted `.part` downloads and enforce the 256 MB cap.
+pub fn tidy_audio_cache() {
+    let dir = audio_cache_dir();
+    if let Ok(rd) = fs::read_dir(&dir) {
+        for p in rd.flatten().map(|e| e.path()) {
+            let is_symlink = fs::symlink_metadata(&p)
+                .map(|m| m.file_type().is_symlink())
+                .unwrap_or(true);
+            if !is_symlink && p.extension().is_some_and(|x| x == "part") {
+                let _ = fs::remove_file(p);
+            }
+        }
+    }
+    evict_audio_cache_in(&dir, AUDIO_CACHE_MAX_BYTES);
+}
+
 pub fn local_download_for(id: &str) -> Option<PathBuf> {
     let dir = download_dir();
     let rd = fs::read_dir(&dir).ok()?;
@@ -1868,5 +1994,30 @@ mod tests {
         let tagged = [b'I', b'D', b'3', 3, 0, 0, 0, 0, 0, 4, 1, 2, 3, 4, 0xff, 0xf1];
         assert_eq!(strip_id3v2(&tagged), &[0xff, 0xf1]);
         assert_eq!(strip_id3v2(&[0xff, 0xf1, 0x50]), &[0xff, 0xf1, 0x50]);
+    }
+
+    #[test]
+    fn audio_cache_evicts_oldest_files_to_limit() {
+        let dir = std::env::temp_dir().join(format!("mintube-cache-test-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        let old = dir.join("old.aac");
+        let mid = dir.join("mid.aac");
+        let new = dir.join("new.aac");
+        let base = std::time::UNIX_EPOCH + std::time::Duration::from_secs(1_700_000_000);
+        for (p, secs) in [(&old, 10u64), (&mid, 20), (&new, 30)] {
+            fs::write(p, vec![1u8; 100]).unwrap();
+            fs::File::options()
+                .append(true)
+                .open(p)
+                .unwrap()
+                .set_modified(base + std::time::Duration::from_secs(secs))
+                .unwrap();
+        }
+        evict_audio_cache_in(&dir, 200);
+        assert!(!old.exists());
+        assert!(mid.exists());
+        assert!(new.exists());
+        let _ = fs::remove_dir_all(&dir);
     }
 }
