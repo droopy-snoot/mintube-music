@@ -47,7 +47,7 @@ Size: **S** an hour or so · **M** a session · **L** several sessions. Order in
 What the Android app does and the desktop app does not yet, checked against `main` on 2026-12-30.
 
 - [ ] **Search as you type.** Desktop: press `S`, type, press Enter, wait. Android: results appear at each short pause and mix songs, artists, albums and playlists; the full song list is added below when typing stops. Use `innertube::search_suggestions`; copy the timing and stale-answer rules from `typed`, `fetch_search` and `found` in `android/src/ui.rs`. (S)
-- [ ] **Song radio.** Playing one song from search or Home fills the queue with similar ones. `innertube::fetch_radio` is ready; desktop never calls it. (S)
+- [x] **Song radio.** Playing one song from search or Home fills the queue with similar ones (#10).
 - [ ] **Shuffle without repeats.** Desktop picks at random at every skip, so songs can repeat and the song it prepared in advance is rarely the one that plays. Android shuffles the queue once and can restore the original order. (S)
 - [ ] **Skip songs that fail.** Desktop shows an error and stops; Android moves on, and gives up after three in a row. (S)
 - [ ] **Gapless playback.** Desktop only looks up the next song's link; Android downloads the song and hands it to the player before the current one ends. (M)
