@@ -31,6 +31,7 @@ use crate::auth::{
 };
 use crate::bar::BarHandle;
 use crate::browser_login::open_incognito_music;
+use crate::i18n::t;
 use crate::img::decode_to_square_rgba;
 use crate::innertube::{
     cached_audio_for, download_track, ensure_visitor_data, fetch_browse_rows, fetch_cover_bytes,
@@ -94,14 +95,14 @@ const SOURCES: [Source; 8] = [
 impl Source {
     fn name(self) -> &'static str {
         match self {
-            Self::Home => "Home",
-            Self::Playlists => "Playlists",
-            Self::Fav => "Fav",
-            Self::Albums => "Albums",
-            Self::Artists => "Artists",
-            Self::Search => "Search",
-            Self::Queue => "Queue",
-            Self::Downloads => "Downloads",
+            Self::Home => t("Home"),
+            Self::Playlists => t("Playlists"),
+            Self::Fav => t("Fav"),
+            Self::Albums => t("Albums"),
+            Self::Artists => t("Artists"),
+            Self::Search => t("Search"),
+            Self::Queue => t("Queue"),
+            Self::Downloads => t("Downloads"),
         }
     }
     fn icon(self) -> &'static str {
@@ -410,9 +411,9 @@ impl App {
             current: None,
             stream_meta: None,
             status: if cookie.is_some() {
-                "Loading…".to_owned()
+                t("Loading…").to_owned()
             } else {
-                "Press S to search".to_owned()
+                t("Press S to search").to_owned()
             },
             status_is_err: false,
             audio: AudioEngine::new(init_vol),
@@ -731,7 +732,7 @@ impl App {
             return;
         }
         self.busy = true;
-        self.set_status("Loading…", false);
+        self.set_status(t("Loading…"), false);
         let tx = self.tx.clone();
         let vd = self.visitor_data.clone();
         let cookie = self.cookie.clone();
@@ -822,7 +823,7 @@ impl App {
         }
         if self.lists[Source::Search.index()].is_empty() {
             self.busy = true;
-            self.set_status("Searching…", false);
+            self.set_status(t("Searching…"), false);
         }
     }
 
@@ -1031,7 +1032,7 @@ impl App {
                 api_ms: 0,
                 cached: true,
             });
-            self.set_status("Playing offline", false);
+            self.set_status(t("Playing offline"), false);
             self.audio.play_local(p);
         } else if let Some(cached_path) = cached_audio_for(&track.id) {
             self.busy = false;
@@ -1041,11 +1042,11 @@ impl App {
                 api_ms: 0,
                 cached: true,
             });
-            self.set_status("Cached · disk", false);
+            self.set_status(t("Cached · disk"), false);
             self.audio.play_local(cached_path);
         } else {
             self.busy = true;
-            self.set_status("Resolving…", false);
+            self.set_status(t("Resolving…"), false);
             self.spawn_resolve(track.clone(), true);
         }
         self.spawn_cover(track.clone());
@@ -1105,7 +1106,7 @@ impl App {
                 .or_else(|| (!original.is_empty()).then_some(0));
             self.queue = original;
             self.shuffle = false;
-            self.set_status("Shuffle off", false);
+            self.set_status(t("Shuffle off"), false);
         } else {
             self.shuffle = true;
             if !self.queue.is_empty() {
@@ -1120,7 +1121,7 @@ impl App {
                 shuffle_queue_keeping_current_first(&mut self.queue, cur, seed);
                 self.queue_idx = Some(0);
             }
-            self.set_status("Shuffle on", false);
+            self.set_status(t("Shuffle on"), false);
         }
         if self.source == Source::Queue {
             self.list_state.select(self.queue_idx);
@@ -1237,7 +1238,7 @@ impl App {
             return;
         };
         if Some(at) == self.queue_idx {
-            self.set_status("Can't remove playing track", false);
+            self.set_status(t("Can't remove playing track"), false);
             return;
         }
         let Some(gone) = remove_queue_track(
@@ -1436,7 +1437,7 @@ impl App {
                                 self.lyrics_synced = false;
                                 self.lyrics_lines = vec![LyricLine {
                                     time_ms: None,
-                                    text: "No lyrics available".to_owned(),
+                                    text: t("No lyrics available").to_owned(),
                                 }];
                             }
                         }
@@ -2004,13 +2005,13 @@ fn draw_sidebar(f: &mut ratatui::Frame, area: Rect, app: &mut App) {
             Style::default().fg(LINE_COL).bg(SIDEBAR_BG),
         )));
         for (lbl, k) in [
-            ("Search", "S"),
-            ("Filter", "/"),
-            ("Lyrics", "y"),
-            ("Up Next", "u"),
-            ("Help", "?"),
+            (t("Search"), "S"),
+            (t("Filter"), "/"),
+            (t("Lyrics"), "y"),
+            (t("Up Next"), "u"),
+            (t("Help"), "?"),
         ] {
-            let gap = iw.saturating_sub(2 + lbl.len() + k.len() + 2);
+            let gap = iw.saturating_sub(2 + lbl.width() + k.len() + 2);
             lines.push(Line::from(vec![
                 Span::styled(format!("  {lbl}"), Style::default().fg(FG_DIM).bg(SIDEBAR_BG)),
                 Span::styled(" ".repeat(gap), Style::default().bg(SIDEBAR_BG)),
@@ -2023,9 +2024,9 @@ fn draw_sidebar(f: &mut ratatui::Frame, area: Rect, app: &mut App) {
             } => (MINT_3, "Premium"),
             AuthStatus::SignedIn {
                 is_premium: false, ..
-            } => (MINT_2, "Signed in"),
-            AuthStatus::Expired { .. } => (WARN, "Expired"),
-            AuthStatus::Guest => (FG_DIM, "Guest"),
+            } => (MINT_2, t("Signed in")),
+            AuthStatus::Expired { .. } => (WARN, t("Expired")),
+            AuthStatus::Guest => (FG_DIM, t("Guest")),
         };
         let row_y = area.y + lines.len() as u16;
         app.last_auth_row = Rect {
@@ -2164,12 +2165,15 @@ fn draw_right_panel(f: &mut ratatui::Frame, area: Rect, app: &mut App, snap: &Pl
     let (tab_left, hint_right) = match app.right_tab {
         RightTab::Lyrics => {
             if app.lyrics_synced {
-                ("Lyrics · SYNC", if div_w >= 34 { "[u] next  [y] hide" } else { "[u] [y]" })
+                (
+                    t("Lyrics · SYNC"),
+                    if div_w >= 34 { t("[u] next  [y] hide") } else { "[u] [y]" },
+                )
             } else {
-                ("Lyrics", "[u] next  [y] hide")
+                (t("Lyrics"), t("[u] next  [y] hide"))
             }
         }
-        RightTab::UpNext => ("Up Next", "[u] lyrics  [y] hide"),
+        RightTab::UpNext => (t("Up Next"), t("[u] lyrics  [y] hide")),
     };
     let gap = div_w.saturating_sub(tab_left.len() + hint_right.len()).max(1);
     let tab_hdr = Paragraph::new(vec![
@@ -2546,7 +2550,7 @@ fn draw_player_dock(
         .current
         .as_ref()
         .map(|t| (t.title.as_str(), t.artist.as_str()))
-        .unwrap_or(("Nothing playing", ""));
+        .unwrap_or((t("Nothing playing"), ""));
 
     let mut badges = String::new();
     if app.shuffle {
@@ -2710,18 +2714,18 @@ fn draw_help(f: &mut ratatui::Frame, area: Rect) {
     };
     let help = Paragraph::new(vec![
         Line::from(""),
-        row("1-8", "Switch source", "Space", "Play / Pause"),
-        row("Tab", "Next source", "n / p", "Next / Prev track"),
-        row("j / k", "Move down / up", "f / b", "Seek +5s / -5s"),
-        row("g / G", "Top / Bottom", "+ / -", "Volume up / down"),
-        row("Enter/l", "Play / Open", "m", "Mute toggle"),
-        row("Esc/h", "Back", "s / r", "Shuffle / Repeat"),
-        row("S / /", "Search / Filter", "a/e/x/C", "Queue ops"),
-        row("y / u", "Lyrics / Up Next", "d", "Save offline"),
-        row("[ / ]", "Scroll lyrics", "L", "Refresh view"),
-        row("K / ⚷", "Sign in / Account", "q", "Quit"),
+        row("1-8", t("Switch source"), "Space", t("Play / Pause")),
+        row("Tab", t("Next source"), "n / p", t("Next / Prev track")),
+        row("j / k", t("Move down / up"), "f / b", t("Seek +5s / -5s")),
+        row("g / G", t("Top / Bottom"), "+ / -", t("Volume up / down")),
+        row("Enter/l", t("Play / Open"), "m", t("Mute toggle")),
+        row("Esc/h", t("Back"), "s / r", t("Shuffle / Repeat")),
+        row("S / /", t("Search / Filter"), "a/e/x/C", t("Queue ops")),
+        row("y / u", t("Lyrics / Up Next"), "d", t("Save offline")),
+        row("[ / ]", t("Scroll lyrics"), "L", t("Refresh view")),
+        row("K / ⚷", t("Sign in / Account"), "q", t("Quit")),
         Line::from(""),
-        Line::from(Span::styled("  Press any key to close", Style::default().fg(FG_DIM))),
+        Line::from(Span::styled(t("  Press any key to close"), Style::default().fg(FG_DIM))),
     ])
     .style(Style::default().bg(SIDEBAR_BG))
     .block(
@@ -2729,7 +2733,7 @@ fn draw_help(f: &mut ratatui::Frame, area: Rect) {
             .borders(Borders::ALL)
             .border_type(BorderType::Rounded)
             .border_style(Style::default().fg(MINT_2))
-            .title(Span::styled(" Keyboard Shortcuts ", Style::default().fg(FG).add_modifier(Modifier::BOLD))),
+            .title(Span::styled(t(" Keyboard Shortcuts "), Style::default().fg(FG).add_modifier(Modifier::BOLD))),
     );
     f.render_widget(help, popup);
 }
@@ -2776,7 +2780,10 @@ fn draw_login_modal(f: &mut ratatui::Frame, area: Rect, app: &mut App) {
             ),
         ),
         AuthStatus::Expired { .. } => (WARN, "● Session expired — sign in again".to_owned()),
-        AuthStatus::Guest => (FG_SOFT, "● Guest mode — sign in for Home, Playlists & Premium".to_owned()),
+        AuthStatus::Guest => (
+            FG_SOFT,
+            t("● Guest mode — sign in for Home, Playlists & Premium").to_owned(),
+        ),
     };
 
     let msg_col = if app.login_err {
@@ -2792,11 +2799,11 @@ fn draw_login_modal(f: &mut ratatui::Frame, area: Rect, app: &mut App) {
         String::new()
     };
 
-    let btn_open = " [1] ↗ Browser ";
-    let btn_paste = if signed_in { " [2] Paste Cookie " } else { " [2] Paste & Sign In " };
-    let btn_refresh = " [r] Refresh ";
-    let btn_out = " [x] Out ";
-    let btn_close = " [Esc] Close ";
+    let btn_open = t(" [1] ↗ Browser ");
+    let btn_paste = if signed_in { t(" [2] Paste Cookie ") } else { t(" [2] Paste & Sign In ") };
+    let btn_refresh = t(" [r] Refresh ");
+    let btn_out = t(" [x] Out ");
+    let btn_close = t(" [Esc] Close ");
 
     app.last_profile_rows.clear();
     let mut lines: Vec<Line> = vec![
@@ -3420,7 +3427,7 @@ pub fn run() -> io::Result<()> {
                                 app.queue_original = None;
                                 app.shuffle = false;
                                 app.queue_idx = None;
-                                app.set_status("Queue cleared", false);
+                                app.set_status(t("Queue cleared"), false);
                             }
                             KeyCode::Char('s') => app.toggle_shuffle(),
                             KeyCode::Char('r') => {
