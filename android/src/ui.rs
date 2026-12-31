@@ -200,7 +200,7 @@ fn lit(env: Env, view: Obj, on: bool) {
     call!(env, view, "android/view/View.setSelected(Z)V", on);
 }
 
-fn clock(ms: i64) -> String {
+pub fn clock(ms: i64) -> String {
     let s = ms.max(0) / 1000;
     match s / 3600 {
         0 => format!("{}:{:02}", s / 60, s % 60),
@@ -321,6 +321,7 @@ impl Ui {
             Ev::Timer(_) => {
                 if !self.now_open {
                     show(env, self.view(env, id::NOW), false);
+                    self.tick(env, p);
                 }
             }
             Ev::Back => self.back(env),
@@ -842,7 +843,10 @@ impl Ui {
                 load_profiles();
             }
             id::ACCOUNT => self.account_menu(env),
-            id::MINI => self.set_now(env, true),
+            id::MINI => {
+                self.set_now(env, true);
+                self.tick(env, p); // While paused nothing else would place the seek bar.
+            }
             id::NOW_CLOSE => self.set_now(env, false),
             id::MINI_PLAY | id::PLAY => p.command(env, Cmd::Toggle),
             id::MINI_NEXT | id::NEXT => p.command(env, Cmd::Next),

@@ -186,6 +186,11 @@ impl App {
         if matches!(ev, Ev::Create(_) | Ev::Start) {
             session::opened(); // Before any page asks for the cookie.
         }
+        match &ev {
+            Ev::Create(_) => p.restore(),
+            Ev::Stop => p.save(env),
+            _ => {}
+        }
         match ev {
             Ev::Playable(id) => p.on_playable(env, &id),
             Ev::Fetched(id) => p.on_fetched(env, &id),
@@ -203,6 +208,7 @@ impl App {
             other => self.ui.handle(env, other, p),
         }
         if std::mem::take(&mut self.player.dirty) {
+            self.player.save(env);
             self.player.publish(env);
             self.ui.player_changed(env, &mut self.player);
         }
