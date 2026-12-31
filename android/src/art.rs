@@ -39,6 +39,10 @@ pub fn url(id: &str, thumb: Option<&str>, px: u32) -> String {
         Some(u) if u.contains("googleusercontent.com") || u.contains("ggpht.com") => {
             format!("{}=w{px}-h{px}-l90-rj", u.split('=').next().unwrap_or(u))
         }
+        // Video stills default to 1280x720: 3.6 MB decoded, for a cover the size of a fingertip.
+        Some(u) if px <= 320 && u.contains("://i.ytimg.com/vi/") => {
+            format!("{}/mqdefault.jpg", u.rsplit_once('/').map_or(u, |s| s.0))
+        }
         Some(u) => u.to_owned(),
         None if id.len() == 11 => format!("https://i.ytimg.com/vi/{id}/mqdefault.jpg"),
         None => String::new(),
@@ -84,6 +88,12 @@ pub fn trim() {
         a.cache.clear();
         a.failed.clear();
     }
+    extern "C" {
+        fn mallopt(param: i32, value: i32) -> i32;
+    }
+    const M_PURGE: i32 = -101;
+    // SAFETY: plain libc call; versions that do not know the option just return 0.
+    unsafe { mallopt(M_PURGE, 0) };
 }
 
 fn worker() {

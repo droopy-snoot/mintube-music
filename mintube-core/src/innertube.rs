@@ -102,7 +102,7 @@ pub struct Track {
     pub local_path: Option<PathBuf>,
 }
 
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct Collection {
     pub browse_id: String,
     pub title: String,
@@ -110,7 +110,7 @@ pub struct Collection {
     pub thumb_url: Option<String>,
 }
 
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, Serialize, Deserialize)]
 pub enum ListRow {
     Track(Track),
     Collection(Collection),
