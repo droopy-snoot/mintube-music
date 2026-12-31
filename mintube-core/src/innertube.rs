@@ -1,7 +1,7 @@
 use std::collections::HashMap;
 use std::fs;
 use std::io::{Read, Write};
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::time::{Instant, SystemTime, UNIX_EPOCH};
 
 use serde::{Deserialize, Serialize};
@@ -15,6 +15,7 @@ const PLAYER_URL_YT: &str = "https://www.youtube.com/youtubei/v1/player?prettyPr
 const PLAYER_URL_YTM: &str = "https://music.youtube.com/youtubei/v1/player?prettyPrint=false";
 const SEARCH_URL_YTM: &str = "https://music.youtube.com/youtubei/v1/search?prettyPrint=false";
 const BROWSE_URL_YTM: &str = "https://music.youtube.com/youtubei/v1/browse?prettyPrint=false";
+const SUGGEST_URL_YTM: &str = "https://music.youtube.com/youtubei/v1/music/get_search_suggestions?prettyPrint=false";
 const NEXT_URL_YTM: &str = "https://music.youtube.com/youtubei/v1/next?prettyPrint=false";
 const PROBE_BYTES: usize = 16 * 1024;
 const URL_SAFETY_MARGIN_SECS: i64 = 300;
@@ -101,7 +102,7 @@ pub struct Track {
     pub local_path: Option<PathBuf>,
 }
 
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct Collection {
     pub browse_id: String,
     pub title: String,
@@ -109,7 +110,7 @@ pub struct Collection {
     pub thumb_url: Option<String>,
 }
 
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, Serialize, Deserialize)]
 pub enum ListRow {
     Track(Track),
     Collection(Collection),
@@ -639,10 +640,11 @@ pub fn probe_client(
 
     // Resolve HLS audio-only playlist when available (bypasses YouTube's ~1 MiB 403 wall on
     // adaptiveFormats direct URLs while delivering 128 kbps ADTS AAC across the full track).
+    // Android plays the direct file, so it skips this extra request.
     let hls_audio: Option<(i64, String)> = resp_json
         .pointer("/streamingData/hlsManifestUrl")
         .and_then(Value::as_str)
-        .filter(|u| u.starts_with("https://"))
+        .filter(|u| !cfg!(target_os = "android") && u.starts_with("https://"))
         .and_then(|master_url| {
             let r = agent
                 .get(master_url)
@@ -779,7 +781,7 @@ pub fn resolve_track(
 ) -> Result<ResolveResult, String> {
     let now = now_unix_i64();
     if let Some(entry) = cache.urls.get(video_id) {
-        let stale_non_hls_visionos = entry.client == "visionos" && entry.hls_url.is_none();
+        let stale_non_hls_visionos = !cfg!(target_os = "android") && entry.client == "visionos" && entry.hls_url.is_none();
         if !stale_non_hls_visionos && entry.expire_unix - URL_SAFETY_MARGIN_SECS > now {
             return Ok(ResolveResult {
                 entry: entry.clone(),
@@ -986,6 +988,194 @@ pub fn list_local_downloads() -> Vec<ListRow> {
     out
 }
 
+pub const AUDIO_CACHE_MAX_BYTES: u64 = 256 * 1024 * 1024;
+
+pub fn audio_cache_dir() -> PathBuf {
+    cache_path().with_file_name("audio-cache")
+}
+
+pub fn audio_cache_part_path(id: &str) -> Option<PathBuf> {
+    if !is_safe_track_id(id) {
+        return None;
+    }
+    let dir = audio_cache_dir();
+    let pid = std::process::id();
+    let now = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_nanos())
+        .unwrap_or(0);
+    Some(dir.join(format!("{id}.{pid}.{now}.part")))
+}
+
+/// Complete cached copy of a previously played song, bumping mtime for LRU eviction.
+pub fn cached_audio_for(id: &str) -> Option<PathBuf> {
+    if !is_safe_track_id(id) {
+        return None;
+    }
+    let dir = audio_cache_dir();
+    for ext in ["aac", "m4a"] {
+        let p = dir.join(format!("{id}.{ext}"));
+        let is_symlink = fs::symlink_metadata(&p)
+            .map(|m| m.file_type().is_symlink())
+            .unwrap_or(true);
+        if is_symlink {
+            continue;
+        }
+        let Ok(meta) = fs::metadata(&p) else {
+            continue;
+        };
+        if meta.is_file() && meta.len() > 0 {
+            if let Ok(f) = fs::File::options().append(true).open(&p) {
+                let _ = f.set_modified(std::time::SystemTime::now());
+            }
+            return Some(p);
+        }
+    }
+    None
+}
+
+/// Commit a completed temporary `.part` file into the 256 MB LRU audio cache.
+pub fn commit_audio_cache_part(id: &str, ext: &str, tmp: &Path) -> Result<PathBuf, String> {
+    if !is_safe_track_id(id) || !matches!(ext, "aac" | "m4a") {
+        return Err("invalid cache track id or extension".to_owned());
+    }
+    let dir = audio_cache_dir();
+    let dir_is_symlink = fs::symlink_metadata(&dir)
+        .map(|m| m.file_type().is_symlink())
+        .unwrap_or(false);
+    if dir_is_symlink {
+        return Err("refusing to write symlinked audio cache dir".to_owned());
+    }
+    fs::create_dir_all(&dir).map_err(|e| format!("cache mkdir failed: {e}"))?;
+    let dst = dir.join(format!("{id}.{ext}"));
+    let dst_is_symlink = fs::symlink_metadata(&dst)
+        .map(|m| m.file_type().is_symlink())
+        .unwrap_or(false);
+    if dst_is_symlink {
+        return Err("refusing to overwrite symlinked audio cache file".to_owned());
+    }
+    fs::File::open(tmp)
+        .and_then(|f| f.sync_all())
+        .map_err(|e| format!("cache sync failed: {e}"))?;
+    fs::rename(tmp, &dst).map_err(|e| format!("cache rename failed: {e}"))?;
+    evict_audio_cache_in(&dir, AUDIO_CACHE_MAX_BYTES);
+    Ok(dst)
+}
+
+/// Remove orphaned `.part` files and enforce the LRU byte cap inside `dir`.
+pub fn evict_audio_cache_in(dir: &Path, limit: u64) {
+    let Ok(rd) = fs::read_dir(dir) else {
+        return;
+    };
+    let mut files: Vec<(std::time::SystemTime, u64, PathBuf)> = Vec::new();
+    for entry in rd.flatten() {
+        let p = entry.path();
+        let is_symlink = fs::symlink_metadata(&p)
+            .map(|m| m.file_type().is_symlink())
+            .unwrap_or(true);
+        if is_symlink {
+            continue;
+        }
+        let Ok(m) = fs::metadata(&p) else {
+            continue;
+        };
+        if !m.is_file() {
+            continue;
+        }
+        if let (Ok(modified), len) = (m.modified(), m.len()) {
+            files.push((modified, len, p));
+        }
+    }
+    let mut total: u64 = files.iter().map(|f| f.1).sum();
+    files.sort_by_key(|f| f.0);
+    for (_, len, path) in files {
+        if total <= limit {
+            break;
+        }
+        if fs::remove_file(path).is_ok() {
+            total = total.saturating_sub(len);
+        }
+    }
+}
+
+/// Once per process start: remove interrupted `.part` downloads and enforce the 256 MB cap.
+pub fn tidy_audio_cache() {
+    let dir = audio_cache_dir();
+    if let Ok(rd) = fs::read_dir(&dir) {
+        for p in rd.flatten().map(|e| e.path()) {
+            let is_symlink = fs::symlink_metadata(&p)
+                .map(|m| m.file_type().is_symlink())
+                .unwrap_or(true);
+            if !is_symlink && p.extension().is_some_and(|x| x == "part") {
+                let _ = fs::remove_file(p);
+            }
+        }
+    }
+    evict_audio_cache_in(&dir, AUDIO_CACHE_MAX_BYTES);
+}
+
+/// Pre-download the next HLS track straight into the 256 MB LRU disk cache for gapless transitions.
+/// Capped at 8 MiB per segment and aborts cleanly if `cancel` is set.
+pub fn prefetch_hls_to_cache(
+    agent: &crate::http::Client,
+    track_id: &str,
+    entry: &CachedUrl,
+    cancel: &std::sync::atomic::AtomicBool,
+) -> Result<(), String> {
+    use std::sync::atomic::Ordering;
+    const MAX_SEG_BYTES: u64 = 8 * 1024 * 1024;
+    if !is_safe_track_id(track_id) || cached_audio_for(track_id).is_some() {
+        return Ok(());
+    }
+    let Some(ref hls_url) = entry.hls_url else {
+        return Ok(());
+    };
+    let dir = audio_cache_dir();
+    if fs::symlink_metadata(&dir)
+        .map(|m| m.file_type().is_symlink())
+        .unwrap_or(false)
+    {
+        return Err("refusing to write symlinked audio cache dir".to_owned());
+    }
+    fs::create_dir_all(&dir).map_err(|e| format!("cache mkdir failed: {e}"))?;
+    let part = audio_cache_part_path(track_id).ok_or("invalid track id")?;
+    let res = (|| -> Result<(), String> {
+        let segs = fetch_hls_segments(agent, hls_url, &entry.user_agent)?;
+        let mut file = fs::File::create(&part).map_err(|e| format!("cache create failed: {e}"))?;
+        for seg in segs {
+            if cancel.load(Ordering::Relaxed) {
+                return Err("cancelled".to_owned());
+            }
+            let resp = agent
+                .get(&seg.url)
+                .set("User-Agent", &entry.user_agent)
+                .call()
+                .map_err(|e| format!("prefetch failed: {e}"))?;
+            let status = resp.status();
+            if status >= 400 {
+                return Err(format!("prefetch HTTP {status}"));
+            }
+            let mut raw = Vec::new();
+            resp.into_reader()
+                .take(MAX_SEG_BYTES)
+                .read_to_end(&mut raw)
+                .map_err(|e| format!("prefetch read failed: {e}"))?;
+            let adts = strip_id3v2(&raw);
+            file.write_all(adts).map_err(|e| format!("prefetch write failed: {e}"))?;
+        }
+        drop(file);
+        if cancel.load(Ordering::Relaxed) {
+            return Err("cancelled".to_owned());
+        }
+        commit_audio_cache_part(track_id, "aac", &part)?;
+        Ok(())
+    })();
+    if res.is_err() {
+        let _ = fs::remove_file(&part);
+    }
+    res
+}
+
 pub fn local_download_for(id: &str) -> Option<PathBuf> {
     let dir = download_dir();
     let rd = fs::read_dir(&dir).ok()?;
@@ -1108,6 +1298,41 @@ pub fn fetch_browse_rows(
     let mut out = Vec::new();
     collect_rows(&json, &mut out, limit, prefer_collections);
     Ok(out)
+}
+
+/// Songs, artists, albums and playlists matching a half-typed query. Roughly three times faster
+/// and five times smaller than a full search.
+pub fn search_suggestions(
+    agent: &crate::http::Client,
+    input: &str,
+    visitor_data: Option<&str>,
+    cookie: Option<&str>,
+) -> Result<Vec<ListRow>, String> {
+    let body = json!({ "input": input, "context": build_client_json(CLIENTS[3], visitor_data) });
+    let json = post_ytm_json(agent, SUGGEST_URL_YTM, body, cookie)?;
+    let mut out = Vec::new();
+    collect_suggestions(&json, &mut out);
+    Ok(out)
+}
+
+fn collect_suggestions(v: &Value, out: &mut Vec<ListRow>) {
+    match v {
+        Value::Object(map) => {
+            let Some(item) = map.get("musicResponsiveListItemRenderer") else {
+                return map.values().for_each(|c| collect_suggestions(c, out));
+            };
+            // Only artists, albums and playlists carry a page of their own; their play overlay
+            // must not make them look like songs.
+            let is_page = item.get("navigationEndpoint").is_some_and(|n| n.get("browseEndpoint").is_some());
+            if is_page {
+                collect_rows(v, out, usize::MAX, true);
+            } else if let Some(t) = parse_responsive_track(item) {
+                push_unique_row(out, ListRow::Track(t));
+            }
+        }
+        Value::Array(arr) => arr.iter().for_each(|c| collect_suggestions(c, out)),
+        _ => {}
+    }
 }
 
 /// Songs YouTube Music would play after `video_id` (its automatic "radio" queue), seed first.
@@ -1562,7 +1787,11 @@ fn parse_responsive_track(item: &Value) -> Option<Track> {
     for part in meta.split('•').map(str::trim).filter(|s| !s.is_empty()) {
         if looks_like_duration(part) {
             duration = part.to_owned();
-        } else if artist.is_empty() && !matches!(part, "Song" | "Video" | "Album" | "Single") {
+        } else if artist.is_empty()
+            && !matches!(part, "Song" | "Video" | "Album" | "Single")
+            && !part.ends_with(" views")
+            && !part.ends_with(" plays")
+        {
             artist = part.to_owned();
         }
     }
@@ -1745,6 +1974,24 @@ mod tests {
     }
 
     #[test]
+    fn suggestions_tell_songs_from_pages() {
+        let col = |t: &str| json!({ "musicResponsiveListItemFlexColumnRenderer": { "text": { "runs": [{ "text": t }] } } });
+        let overlay = json!({ "playEndpoint": { "watchEndpoint": { "videoId": "5NV6Rdv1a3I" } } });
+        let v = json!([
+            { "musicResponsiveListItemRenderer": {
+                "navigationEndpoint": { "browseEndpoint": { "browseId": "UCabc" } },
+                "overlay": overlay, "flexColumns": [col("Tim Maia"), col("5.84M monthly audience")] } },
+            { "musicResponsiveListItemRenderer": {
+                "navigationEndpoint": { "watchEndpoint": { "videoId": "5NV6Rdv1a3I" } },
+                "overlay": overlay, "flexColumns": [col("Sossego"), col("Song • Tim Maia • 90M plays")] } }
+        ]);
+        let mut out = Vec::new();
+        collect_suggestions(&v, &mut out);
+        assert!(matches!(&out[0], ListRow::Collection(c) if c.browse_id == "UCabc" && c.title == "Tim Maia"));
+        assert!(matches!(&out[1], ListRow::Track(t) if t.title == "Sossego" && t.artist == "Tim Maia"));
+    }
+
+    #[test]
     fn parses_radio_queue_without_duplicates() {
         let item = json!({ "playlistPanelVideoRenderer": {
             "videoId": "5NV6Rdv1a3I",
@@ -1804,5 +2051,30 @@ mod tests {
         let tagged = [b'I', b'D', b'3', 3, 0, 0, 0, 0, 0, 4, 1, 2, 3, 4, 0xff, 0xf1];
         assert_eq!(strip_id3v2(&tagged), &[0xff, 0xf1]);
         assert_eq!(strip_id3v2(&[0xff, 0xf1, 0x50]), &[0xff, 0xf1, 0x50]);
+    }
+
+    #[test]
+    fn audio_cache_evicts_oldest_files_to_limit() {
+        let dir = std::env::temp_dir().join(format!("mintube-cache-test-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        let old = dir.join("old.aac");
+        let mid = dir.join("mid.aac");
+        let new = dir.join("new.aac");
+        let base = std::time::UNIX_EPOCH + std::time::Duration::from_secs(1_700_000_000);
+        for (p, secs) in [(&old, 10u64), (&mid, 20), (&new, 30)] {
+            fs::write(p, vec![1u8; 100]).unwrap();
+            fs::File::options()
+                .append(true)
+                .open(p)
+                .unwrap()
+                .set_modified(base + std::time::Duration::from_secs(secs))
+                .unwrap();
+        }
+        evict_audio_cache_in(&dir, 200);
+        assert!(!old.exists());
+        assert!(mid.exists());
+        assert!(new.exists());
+        let _ = fs::remove_dir_all(&dir);
     }
 }

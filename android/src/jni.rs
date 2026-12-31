@@ -384,6 +384,6 @@ pub fn log(msg: &str) {
     }
     if let Ok(text) = CString::new(msg.replace('\0', "")) {
         // SAFETY: both strings are NUL-terminated and outlive the call.
-        unsafe { __android_log_write(4, c"mintube".as_ptr().cast(), text.as_ptr().cast()) };
+        unsafe { __android_log_write(5, c"mintube".as_ptr().cast(), text.as_ptr().cast()) };
     }
 }

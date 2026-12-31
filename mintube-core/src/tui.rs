@@ -31,13 +31,14 @@ use crate::auth::{
 };
 use crate::bar::BarHandle;
 use crate::browser_login::open_incognito_music;
+use crate::i18n::t;
 use crate::img::decode_to_square_rgba;
 use crate::innertube::{
-    download_track, ensure_visitor_data, fetch_browse_rows, fetch_cover_bytes,
+    cached_audio_for, download_track, ensure_visitor_data, fetch_browse_rows, fetch_cover_bytes,
     fetch_lyrics_data, fetch_mini_cover_bytes, fetch_radio, list_local_downloads, load_cache,
-    load_cookie_header, load_volume_pct, local_download_for, make_agent, resolve_track,
-    save_volume_pct, search_songs, CachedUrl, ListRow, LyricLine, LyricsData, ResolverCache, Track,
-    CLIENTS,
+    load_cookie_header, load_volume_pct, local_download_for, make_agent, prefetch_hls_to_cache,
+    resolve_track, save_volume_pct, search_songs, search_suggestions, tidy_audio_cache, CachedUrl,
+    ListRow, LyricLine, LyricsData, ResolverCache, Track, CLIENTS,
 };
 use crate::sixel::{
     compute_art_geometry, compute_mini_side_px, encode_kitty, encode_sixel, encode_sixel_mini,
@@ -94,14 +95,14 @@ const SOURCES: [Source; 8] = [
 impl Source {
     fn name(self) -> &'static str {
         match self {
-            Self::Home => "Home",
-            Self::Playlists => "Playlists",
-            Self::Fav => "Fav",
-            Self::Albums => "Albums",
-            Self::Artists => "Artists",
-            Self::Search => "Search",
-            Self::Queue => "Queue",
-            Self::Downloads => "Downloads",
+            Self::Home => t("Home"),
+            Self::Playlists => t("Playlists"),
+            Self::Fav => t("Fav"),
+            Self::Albums => t("Albums"),
+            Self::Artists => t("Artists"),
+            Self::Search => t("Search"),
+            Self::Queue => t("Queue"),
+            Self::Downloads => t("Downloads"),
         }
     }
     fn icon(self) -> &'static str {
@@ -208,12 +209,24 @@ enum BgEvent {
     },
     ProfilesLoaded(Result<Vec<AccountProfile>, String>),
     RadioLoaded(String, Result<Vec<Track>, String>),
+    SearchFound {
+        seq: u64,
+        quick: bool,
+        result: Result<Vec<ListRow>, String>,
+        ms: u128,
+    },
 }
 
 struct App {
     source: Source,
     input_mode: InputMode,
     search_query: String,
+    live_query: String,
+    search_seq: u64,
+    search_suggested: u64,
+    search_complete: bool,
+    suggest_due: Option<Instant>,
+    settle_due: Option<Instant>,
     filter_text: String,
     show_help: bool,
     show_login: bool,
@@ -255,9 +268,13 @@ struct App {
     lists: [Vec<ListRow>; 8],
     sub_view: Option<SubView>,
     queue: Vec<Track>,
+    queue_original: Option<Vec<Track>>,
     queue_idx: Option<usize>,
     shuffle: bool,
     repeat: RepeatMode,
+    consecutive_failures: u32,
+    failed_track_id: Option<String>,
+    playing_cache_path: Option<std::path::PathBuf>,
     list_state: ListState,
     current: Option<Track>,
     stream_meta: Option<StreamMeta>,
@@ -273,6 +290,7 @@ struct App {
     auth_status: AuthStatus,
     last_auth_refresh: Instant,
     prefetched_for: Option<String>,
+    prefetch_cancel: Option<Arc<std::sync::atomic::AtomicBool>>,
     tick: usize,
     last_list_area: Rect,
     last_lyrics_area: Rect,
@@ -289,6 +307,7 @@ struct App {
 
 impl App {
     fn new() -> Self {
+        tidy_audio_cache();
         let (tx, rx) = mpsc::channel();
         // Single background worker fetches tiny 64px thumbs so scrolling never spawns thread storms.
         let (mini_tx, mini_rx) = mpsc::channel::<(String, Option<String>)>();
@@ -336,6 +355,12 @@ impl App {
                 InputMode::Search
             },
             search_query: String::new(),
+            live_query: String::new(),
+            search_seq: 0,
+            search_suggested: 0,
+            search_complete: false,
+            suggest_due: None,
+            settle_due: None,
             filter_text: String::new(),
             show_help: false,
             show_login: false,
@@ -377,16 +402,20 @@ impl App {
             lists: Default::default(),
             sub_view: None,
             queue: Vec::new(),
+            queue_original: None,
             queue_idx: None,
             shuffle: false,
             repeat: RepeatMode::Off,
+            consecutive_failures: 0,
+            failed_track_id: None,
+            playing_cache_path: None,
             list_state,
             current: None,
             stream_meta: None,
             status: if cookie.is_some() {
-                "Loading…".to_owned()
+                t("Loading…").to_owned()
             } else {
-                "Press S to search".to_owned()
+                t("Press S to search").to_owned()
             },
             status_is_err: false,
             audio: AudioEngine::new(init_vol),
@@ -406,6 +435,7 @@ impl App {
             cookie,
             last_auth_refresh: Instant::now(),
             prefetched_for: None,
+            prefetch_cancel: None,
             tick: 0,
             last_list_area: Rect::default(),
             last_lyrics_area: Rect::default(),
@@ -705,7 +735,7 @@ impl App {
             return;
         }
         self.busy = true;
-        self.set_status("Loading…", false);
+        self.set_status(t("Loading…"), false);
         let tx = self.tx.clone();
         let vd = self.visitor_data.clone();
         let cookie = self.cookie.clone();
@@ -750,31 +780,101 @@ impl App {
         });
     }
 
-    fn spawn_search(&mut self) {
-        let q = self.search_query.trim().to_owned();
-        if q.is_empty() {
+    fn typed_search(&mut self) {
+        let q = self
+            .search_query
+            .split_whitespace()
+            .collect::<Vec<_>>()
+            .join(" ");
+        if q.chars().count() < 2 {
+            self.leave_search();
+            if q.is_empty() && self.source == Source::Search && self.sub_view.is_none() {
+                self.lists[Source::Search.index()].clear();
+                self.list_state.select(Some(0));
+            }
             return;
         }
+        if q != self.live_query {
+            self.start_search(q);
+            let now = Instant::now();
+            self.suggest_due = Some(now + SUGGEST_DELAY);
+            self.settle_due = Some(now + SETTLE_DELAY);
+        }
+    }
+
+    fn leave_search(&mut self) {
+        self.suggest_due = None;
+        self.settle_due = None;
+        self.live_query.clear();
+        self.search_seq += 1;
+        self.search_suggested = self.search_seq;
+        self.search_complete = false;
+        self.busy = false;
+    }
+
+    fn start_search(&mut self, q: String) {
+        self.search_seq += 1;
+        self.search_complete = false;
+        self.live_query = q;
+        let refining = self.source == Source::Search && self.sub_view.is_none();
         self.source = Source::Search;
         self.sub_view = None;
         self.filter_text.clear();
-        self.needs_sixel_clear = !self.kitty_gfx;
-        self.busy = true;
-        self.set_status("Searching…", false);
+        if !refining {
+            self.lists[Source::Search.index()].clear();
+            self.list_state.select(Some(0));
+            self.needs_sixel_clear = !self.kitty_gfx;
+        }
+        if self.lists[Source::Search.index()].is_empty() {
+            self.busy = true;
+            self.set_status(t("Searching…"), false);
+        }
+    }
+
+    fn fetch_search(&mut self, quick: bool) {
+        if self.live_query.is_empty() {
+            return;
+        }
+        if !quick {
+            self.suggest_due = None;
+            self.settle_due = None;
+        }
+        let q = self.live_query.clone();
+        let seq = self.search_seq;
         let tx = self.tx.clone();
         let vd = self.visitor_data.clone();
         let cookie = self.cookie.clone();
         let agent = Arc::clone(&self.http_client);
         thread::spawn(move || {
             let t0 = Instant::now();
-            let result = search_songs(&agent, &q, vd.as_deref(), cookie.as_deref(), 40);
-            let _ = tx.send(BgEvent::Loaded {
-                source: Source::Search,
-                sub_title: None,
+            let result = if quick {
+                search_suggestions(&agent, &q, vd.as_deref(), cookie.as_deref())
+            } else {
+                search_songs(&agent, &q, vd.as_deref(), cookie.as_deref(), 40)
+            };
+            let _ = tx.send(BgEvent::SearchFound {
+                seq,
+                quick,
                 result,
                 ms: t0.elapsed().as_millis(),
             });
         });
+    }
+
+    fn next_search_wait_ms(&self) -> Option<u64> {
+        let now = Instant::now();
+        [self.suggest_due, self.settle_due]
+            .into_iter()
+            .flatten()
+            .map(|due| due.saturating_duration_since(now).as_millis() as u64)
+            .min()
+    }
+
+    fn spawn_search(&mut self) {
+        self.typed_search();
+        if !self.search_complete && !self.live_query.is_empty() {
+            self.fetch_search(false);
+        }
     }
 
     fn spawn_resolve(&self, track: Track, auto_play: bool) {
@@ -875,10 +975,14 @@ impl App {
         match row {
             ListRow::Collection(c) => self.open_collection(c.browse_id, c.title),
             ListRow::Track(track) => {
+                self.consecutive_failures = 0;
+                self.failed_track_id = None;
                 // One song from Search or Home starts a radio queue; playlists/albums play in order.
                 let start_radio = self.sub_view.is_none()
                     && matches!(self.source, Source::Search | Source::Home);
                 if self.source != Source::Queue {
+                    self.queue_original = None;
+                    self.shuffle = false;
                     if start_radio {
                         self.queue = vec![track.clone()];
                         self.queue_idx = Some(0);
@@ -921,49 +1025,117 @@ impl App {
         };
         self.bar.set_title(&bar_title);
 
-        let local = track.local_path.clone().or_else(|| local_download_for(&track.id));
-        if let Some(p) = local {
+        self.failed_track_id = None;
+        self.playing_cache_path = None;
+        self.audio.stop();
+        let offline = track.local_path.clone().or_else(|| local_download_for(&track.id));
+        if let Some(p) = offline {
             self.busy = false;
             self.stream_meta = Some(StreamMeta {
                 itag: 0,
                 api_ms: 0,
                 cached: true,
             });
-            self.set_status("Playing offline", false);
+            self.set_status(t("Playing offline"), false);
             self.audio.play_local(p);
+        } else if let Some(cached_path) = cached_audio_for(&track.id) {
+            self.busy = false;
+            self.playing_cache_path = Some(cached_path.clone());
+            self.stream_meta = Some(StreamMeta {
+                itag: 0,
+                api_ms: 0,
+                cached: true,
+            });
+            self.set_status(t("Cached · disk"), false);
+            self.audio.play_local(cached_path);
         } else {
             self.busy = true;
-            self.set_status("Resolving…", false);
+            self.set_status(t("Resolving…"), false);
             self.spawn_resolve(track.clone(), true);
         }
         self.spawn_cover(track.clone());
         self.spawn_lyrics(track);
+        self.prefetch_next_in_queue();
+    }
 
-        if let Some(next_idx) = self.next_queue_index(1) {
-            if let Some(next) = self.queue.get(next_idx).cloned() {
-                if next.local_path.is_none() && self.prefetched_for.as_deref() != Some(&next.id) {
-                    self.prefetched_for = Some(next.id.clone());
-                    self.spawn_resolve(next, false);
-                }
-            }
+    fn cancel_audio_prefetch(&mut self) {
+        if let Some(flag) = self.prefetch_cancel.take() {
+            flag.store(true, std::sync::atomic::Ordering::Relaxed);
         }
+    }
+
+    fn spawn_audio_prefetch(&mut self, track_id: String, entry: CachedUrl) {
+        if entry.hls_url.is_none()
+            || local_download_for(&track_id).is_some()
+            || cached_audio_for(&track_id).is_some()
+        {
+            return;
+        }
+        self.cancel_audio_prefetch();
+        let cancel = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        self.prefetch_cancel = Some(Arc::clone(&cancel));
+        let agent = Arc::clone(&self.http_client);
+        thread::spawn(move || {
+            let _ = prefetch_hls_to_cache(&agent, &track_id, &entry, &cancel);
+        });
+    }
+
+    fn prefetch_next_in_queue(&mut self) {
+        let Some(next_idx) = self.next_queue_index(1) else {
+            self.cancel_audio_prefetch();
+            self.prefetched_for = None;
+            return;
+        };
+        let Some(next) = self.queue.get(next_idx).cloned() else {
+            return;
+        };
+        if next.local_path.is_some() || local_download_for(&next.id).is_some() {
+            self.cancel_audio_prefetch();
+            self.prefetched_for = Some(next.id);
+            return;
+        }
+        if self.prefetched_for.as_deref() != Some(&next.id) {
+            self.cancel_audio_prefetch();
+            self.prefetched_for = Some(next.id.clone());
+            self.spawn_resolve(next, false);
+        }
+    }
+
+    fn toggle_shuffle(&mut self) {
+        if let Some(original) = self.queue_original.take() {
+            let cur_id = self.current.as_ref().map(|t| t.id.clone());
+            self.queue_idx = cur_id
+                .as_deref()
+                .and_then(|id| original.iter().position(|t| t.id == id))
+                .or_else(|| (!original.is_empty()).then_some(0));
+            self.queue = original;
+            self.shuffle = false;
+            self.set_status(t("Shuffle off"), false);
+        } else {
+            self.shuffle = true;
+            if !self.queue.is_empty() {
+                self.queue_original = Some(self.queue.clone());
+                let cur = self.queue_idx.unwrap_or(0).min(self.queue.len() - 1);
+                let seed = std::time::SystemTime::now()
+                    .duration_since(std::time::UNIX_EPOCH)
+                    .map(|d| d.as_nanos() as u64)
+                    .unwrap_or(1)
+                    ^ (self as *const _ as u64)
+                    | 1;
+                shuffle_queue_keeping_current_first(&mut self.queue, cur, seed);
+                self.queue_idx = Some(0);
+            }
+            self.set_status(t("Shuffle on"), false);
+        }
+        if self.source == Source::Queue {
+            self.list_state.select(self.queue_idx);
+        }
+        self.prefetch_next_in_queue();
     }
 
     fn next_queue_index(&self, delta: isize) -> Option<usize> {
         if self.queue.is_empty() {
             return None;
-        }
-        if self.shuffle && delta > 0 && self.queue.len() > 1 {
-            let cur = self.queue_idx.unwrap_or(0);
-            let tick = std::time::SystemTime::now()
-                .duration_since(std::time::UNIX_EPOCH)
-                .map(|d| d.subsec_nanos() as usize)
-                .unwrap_or(1);
-            let mut next = tick % self.queue.len();
-            if next == cur {
-                next = (next + 1) % self.queue.len();
-            }
-            return Some(next);
         }
         let cur = self.queue_idx.unwrap_or(0) as isize;
         let next = cur + delta;
@@ -982,7 +1154,41 @@ impl App {
         }
     }
 
+    fn handle_track_failure(&mut self, err: String) {
+        let cur_id = self.current.as_ref().map(|t| t.id.clone());
+        if cur_id.is_some() && self.failed_track_id == cur_id {
+            return;
+        }
+        // Corrupt disk cache entry? Delete it and retry once over the network.
+        if let Some(bad_cache) = self.playing_cache_path.take() {
+            let _ = std::fs::remove_file(bad_cache);
+            if let Some(t) = self.current.clone() {
+                self.start_track(t);
+                return;
+            }
+        }
+        self.failed_track_id = cur_id;
+        self.busy = false;
+        self.audio.stop();
+        let has_next = self.next_queue_index(1).is_some();
+        let (count, do_skip) = should_skip_after_failure(self.consecutive_failures, self.repeat, has_next);
+        self.consecutive_failures = count;
+        if do_skip {
+            self.set_status(
+                format!("Skipped ({count}/{MAX_CONSECUTIVE_FAILURES}): {}", truncate_w(&err, 26)),
+                true,
+            );
+            self.skip(1, true);
+        } else {
+            self.set_status(truncate_w(&err, 40), true);
+        }
+    }
+
     fn skip(&mut self, delta: isize, auto_end: bool) {
+        if !auto_end {
+            self.consecutive_failures = 0;
+            self.failed_track_id = None;
+        }
         if auto_end && self.repeat == RepeatMode::One {
             if let Some(t) = self.current.clone() {
                 self.start_track(t);
@@ -1015,11 +1221,43 @@ impl App {
                 .unwrap_or(0)
                 .min(self.queue.len());
             self.set_status(format!("Up next: {}", truncate_w(&track.title, 24)), false);
+            if let Some(orig) = &mut self.queue_original {
+                orig.push(track.clone());
+            }
             self.queue.insert(at, track);
         } else {
             self.set_status(format!("Queued: {}", truncate_w(&track.title, 24)), false);
+            if let Some(orig) = &mut self.queue_original {
+                orig.push(track.clone());
+            }
             self.queue.push(track);
         }
+    }
+
+    fn remove_selected_from_queue(&mut self) {
+        if self.source != Source::Queue || self.sub_view.is_some() {
+            return;
+        }
+        let Some(at) = self.list_state.selected() else {
+            return;
+        };
+        if Some(at) == self.queue_idx {
+            self.set_status(t("Can't remove playing track"), false);
+            return;
+        }
+        let Some(gone) = remove_queue_track(
+            &mut self.queue,
+            &mut self.queue_original,
+            &mut self.queue_idx,
+            at,
+        ) else {
+            return;
+        };
+        self.list_state
+            .select((!self.queue.is_empty()).then_some(at.min(self.queue.len() - 1)));
+        self.needs_sixel_clear = !self.kitty_gfx;
+        self.prefetch_next_in_queue();
+        self.set_status(format!("Removed: {}", truncate_w(&gone.title, 24)), false);
     }
 
     fn download_selected(&mut self) {
@@ -1173,16 +1411,26 @@ impl App {
                             },
                             false,
                         );
-                        self.audio.play(entry, api_ms);
+                        self.audio.play_with_cache(track.id, entry, api_ms);
                     }
                 }
                 BgEvent::Resolved {
+                    track,
                     result: Err(e),
                     auto_play: true,
-                    ..
                 } => {
-                    self.busy = false;
-                    self.set_status(truncate_w(&e, 40), true);
+                    if self.current.as_ref().map(|t| t.id.as_str()) == Some(track.id.as_str()) {
+                        self.handle_track_failure(e);
+                    }
+                }
+                BgEvent::Resolved {
+                    track,
+                    result: Ok((entry, _, _)),
+                    auto_play: false,
+                } => {
+                    if self.prefetched_for.as_deref() == Some(track.id.as_str()) {
+                        self.spawn_audio_prefetch(track.id, entry);
+                    }
                 }
                 BgEvent::Resolved { auto_play: false, .. } => {}
                 BgEvent::Lyrics(id, maybe_data) => {
@@ -1196,7 +1444,7 @@ impl App {
                                 self.lyrics_synced = false;
                                 self.lyrics_lines = vec![LyricLine {
                                     time_ms: None,
-                                    text: "No lyrics available".to_owned(),
+                                    text: t("No lyrics available").to_owned(),
                                 }];
                             }
                         }
@@ -1356,24 +1604,68 @@ impl App {
                     if self.queue.len() == 1
                         && self.current.as_ref().map(|t| t.id.as_str()) == Some(seed.as_str())
                     {
-                        let added = merge_radio_tracks(&mut self.queue, tracks);
+                        let added = merge_radio_tracks(&mut self.queue, tracks.clone());
+                        if let Some(orig) = &mut self.queue_original {
+                            merge_radio_tracks(orig, tracks);
+                        }
                         if added > 0 {
                             self.set_status(format!("Radio: +{added} queued"), false);
-                            if let Some(next_idx) = self.next_queue_index(1) {
-                                if let Some(next) = self.queue.get(next_idx).cloned() {
-                                    if next.local_path.is_none()
-                                        && self.prefetched_for.as_deref() != Some(&next.id)
-                                    {
-                                        self.prefetched_for = Some(next.id.clone());
-                                        self.spawn_resolve(next, false);
-                                    }
-                                }
-                            }
+                            self.prefetch_next_in_queue();
                         }
                     }
                 }
                 BgEvent::RadioLoaded(_, Err(_)) => {}
+                BgEvent::SearchFound {
+                    seq,
+                    quick,
+                    result,
+                    ms,
+                } => {
+                    let mut reset_sel = false;
+                    let mut new_status: Option<(String, bool)> = None;
+                    let mut clear_busy = false;
+                    let changed = apply_search_found(
+                        &mut self.lists[Source::Search.index()],
+                        self.search_seq,
+                        &mut self.search_suggested,
+                        &mut self.search_complete,
+                        self.live_query.is_empty(),
+                        self.sub_view.is_some(),
+                        seq,
+                        quick,
+                        result,
+                        ms,
+                        &mut reset_sel,
+                        &mut new_status,
+                        &mut clear_busy,
+                    );
+                    if clear_busy {
+                        self.busy = false;
+                    }
+                    if let Some((msg, is_err)) = new_status {
+                        self.set_status(msg, is_err);
+                    }
+                    if changed && self.source == Source::Search && self.sub_view.is_none() {
+                        self.needs_sixel_clear = !self.kitty_gfx;
+                        if reset_sel {
+                            self.list_state
+                                .select((!self.lists[Source::Search.index()].is_empty()).then_some(0));
+                        }
+                    }
+                }
             }
+        }
+
+        let now = Instant::now();
+        if self.suggest_due.is_some_and(|due| now >= due) {
+            self.suggest_due = None;
+            self.fetch_search(true);
+            dirty = true;
+        }
+        if self.settle_due.is_some_and(|due| now >= due) {
+            self.settle_due = None;
+            self.fetch_search(false);
+            dirty = true;
         }
 
         // Keep YouTube Music / Premium cookies fresh in the background (~12 min interval, zero WebView).
@@ -1382,6 +1674,9 @@ impl App {
         }
 
         let snap = self.audio.snapshot();
+        if snap.error.is_none() && snap.first_audio_ms.is_some() {
+            self.consecutive_failures = 0;
+        }
         if snap.finished && snap.error.is_none() && self.current.is_some() {
             if self.repeat == RepeatMode::One
                 || self.repeat == RepeatMode::All
@@ -1393,8 +1688,7 @@ impl App {
                 self.skip(1, true);
             }
         } else if let Some(err) = snap.error {
-            self.busy = false;
-            self.set_status(truncate_w(&err, 40), true);
+            self.handle_track_failure(err);
             dirty = true;
         }
         self.sync_media_controls();
@@ -1721,13 +2015,13 @@ fn draw_sidebar(f: &mut ratatui::Frame, area: Rect, app: &mut App) {
             Style::default().fg(LINE_COL).bg(SIDEBAR_BG),
         )));
         for (lbl, k) in [
-            ("Search", "S"),
-            ("Filter", "/"),
-            ("Lyrics", "y"),
-            ("Up Next", "u"),
-            ("Help", "?"),
+            (t("Search"), "S"),
+            (t("Filter"), "/"),
+            (t("Lyrics"), "y"),
+            (t("Up Next"), "u"),
+            (t("Help"), "?"),
         ] {
-            let gap = iw.saturating_sub(2 + lbl.len() + k.len() + 2);
+            let gap = iw.saturating_sub(2 + lbl.width() + k.len() + 2);
             lines.push(Line::from(vec![
                 Span::styled(format!("  {lbl}"), Style::default().fg(FG_DIM).bg(SIDEBAR_BG)),
                 Span::styled(" ".repeat(gap), Style::default().bg(SIDEBAR_BG)),
@@ -1740,9 +2034,9 @@ fn draw_sidebar(f: &mut ratatui::Frame, area: Rect, app: &mut App) {
             } => (MINT_3, "Premium"),
             AuthStatus::SignedIn {
                 is_premium: false, ..
-            } => (MINT_2, "Signed in"),
-            AuthStatus::Expired { .. } => (WARN, "Expired"),
-            AuthStatus::Guest => (FG_DIM, "Guest"),
+            } => (MINT_2, t("Signed in")),
+            AuthStatus::Expired { .. } => (WARN, t("Expired")),
+            AuthStatus::Guest => (FG_DIM, t("Guest")),
         };
         let row_y = area.y + lines.len() as u16;
         app.last_auth_row = Rect {
@@ -1881,12 +2175,15 @@ fn draw_right_panel(f: &mut ratatui::Frame, area: Rect, app: &mut App, snap: &Pl
     let (tab_left, hint_right) = match app.right_tab {
         RightTab::Lyrics => {
             if app.lyrics_synced {
-                ("Lyrics · SYNC", if div_w >= 34 { "[u] next  [y] hide" } else { "[u] [y]" })
+                (
+                    t("Lyrics · SYNC"),
+                    if div_w >= 34 { t("[u] next  [y] hide") } else { "[u] [y]" },
+                )
             } else {
-                ("Lyrics", "[u] next  [y] hide")
+                (t("Lyrics"), t("[u] next  [y] hide"))
             }
         }
-        RightTab::UpNext => ("Up Next", "[u] lyrics  [y] hide"),
+        RightTab::UpNext => (t("Up Next"), t("[u] lyrics  [y] hide")),
     };
     let gap = div_w.saturating_sub(tab_left.len() + hint_right.len()).max(1);
     let tab_hdr = Paragraph::new(vec![
@@ -2263,7 +2560,7 @@ fn draw_player_dock(
         .current
         .as_ref()
         .map(|t| (t.title.as_str(), t.artist.as_str()))
-        .unwrap_or(("Nothing playing", ""));
+        .unwrap_or((t("Nothing playing"), ""));
 
     let mut badges = String::new();
     if app.shuffle {
@@ -2427,18 +2724,18 @@ fn draw_help(f: &mut ratatui::Frame, area: Rect) {
     };
     let help = Paragraph::new(vec![
         Line::from(""),
-        row("1-8", "Switch source", "Space", "Play / Pause"),
-        row("Tab", "Next source", "n / p", "Next / Prev track"),
-        row("j / k", "Move down / up", "f / b", "Seek +5s / -5s"),
-        row("g / G", "Top / Bottom", "+ / -", "Volume up / down"),
-        row("Enter/l", "Play / Open", "m", "Mute toggle"),
-        row("Esc/h", "Back", "s / r", "Shuffle / Repeat"),
-        row("S / /", "Search / Filter", "a / e / C", "Queue ops"),
-        row("y / u", "Lyrics / Up Next", "d", "Save offline"),
-        row("[ / ]", "Scroll lyrics", "L", "Refresh view"),
-        row("K / ⚷", "Sign in / Account", "q", "Quit"),
+        row("1-8", t("Switch source"), "Space", t("Play / Pause")),
+        row("Tab", t("Next source"), "n / p", t("Next / Prev track")),
+        row("j / k", t("Move down / up"), "f / b", t("Seek +5s / -5s")),
+        row("g / G", t("Top / Bottom"), "+ / -", t("Volume up / down")),
+        row("Enter/l", t("Play / Open"), "m", t("Mute toggle")),
+        row("Esc/h", t("Back"), "s / r", t("Shuffle / Repeat")),
+        row("S / /", t("Search / Filter"), "a/e/x/C", t("Queue ops")),
+        row("y / u", t("Lyrics / Up Next"), "d", t("Save offline")),
+        row("[ / ]", t("Scroll lyrics"), "L", t("Refresh view")),
+        row("K / ⚷", t("Sign in / Account"), "q", t("Quit")),
         Line::from(""),
-        Line::from(Span::styled("  Press any key to close", Style::default().fg(FG_DIM))),
+        Line::from(Span::styled(t("  Press any key to close"), Style::default().fg(FG_DIM))),
     ])
     .style(Style::default().bg(SIDEBAR_BG))
     .block(
@@ -2446,7 +2743,7 @@ fn draw_help(f: &mut ratatui::Frame, area: Rect) {
             .borders(Borders::ALL)
             .border_type(BorderType::Rounded)
             .border_style(Style::default().fg(MINT_2))
-            .title(Span::styled(" Keyboard Shortcuts ", Style::default().fg(FG).add_modifier(Modifier::BOLD))),
+            .title(Span::styled(t(" Keyboard Shortcuts "), Style::default().fg(FG).add_modifier(Modifier::BOLD))),
     );
     f.render_widget(help, popup);
 }
@@ -2493,7 +2790,10 @@ fn draw_login_modal(f: &mut ratatui::Frame, area: Rect, app: &mut App) {
             ),
         ),
         AuthStatus::Expired { .. } => (WARN, "● Session expired — sign in again".to_owned()),
-        AuthStatus::Guest => (FG_SOFT, "● Guest mode — sign in for Home, Playlists & Premium".to_owned()),
+        AuthStatus::Guest => (
+            FG_SOFT,
+            t("● Guest mode — sign in for Home, Playlists & Premium").to_owned(),
+        ),
     };
 
     let msg_col = if app.login_err {
@@ -2509,11 +2809,11 @@ fn draw_login_modal(f: &mut ratatui::Frame, area: Rect, app: &mut App) {
         String::new()
     };
 
-    let btn_open = " [1] ↗ Browser ";
-    let btn_paste = if signed_in { " [2] Paste Cookie " } else { " [2] Paste & Sign In " };
-    let btn_refresh = " [r] Refresh ";
-    let btn_out = " [x] Out ";
-    let btn_close = " [Esc] Close ";
+    let btn_open = t(" [1] ↗ Browser ");
+    let btn_paste = if signed_in { t(" [2] Paste Cookie ") } else { t(" [2] Paste & Sign In ") };
+    let btn_refresh = t(" [r] Refresh ");
+    let btn_out = t(" [x] Out ");
+    let btn_close = t(" [Esc] Close ");
 
     app.last_profile_rows.clear();
     let mut lines: Vec<Line> = vec![
@@ -2989,7 +3289,10 @@ pub fn run() -> io::Result<()> {
                 }
             }
 
-            let poll_ms = if active_anim { 65 } else { 250 };
+            let mut poll_ms = if active_anim { 65 } else { 250 };
+            if let Some(wait) = app.next_search_wait_ms() {
+                poll_ms = poll_ms.min(wait.max(10));
+            }
             if event::poll(Duration::from_millis(poll_ms))? {
                 needs_draw = true;
                 let visible = app.visible_rows();
@@ -3056,6 +3359,7 @@ pub fn run() -> io::Result<()> {
                                 KeyCode::Backspace => match app.input_mode {
                                     InputMode::Search => {
                                         app.search_query.pop();
+                                        app.typed_search();
                                     }
                                     InputMode::Filter => {
                                         app.filter_text.pop();
@@ -3065,7 +3369,10 @@ pub fn run() -> io::Result<()> {
                                     InputMode::None => {}
                                 },
                                 KeyCode::Char(c) => match app.input_mode {
-                                    InputMode::Search => app.search_query.push(c),
+                                    InputMode::Search => {
+                                        app.search_query.push(c);
+                                        app.typed_search();
+                                    }
                                     InputMode::Filter => {
                                         app.filter_text.push(c);
                                         app.list_state.select(Some(0));
@@ -3145,19 +3452,18 @@ pub fn run() -> io::Result<()> {
                             KeyCode::Char('m') => app.audio.toggle_mute(),
                             KeyCode::Char('a') => app.queue_selected(false),
                             KeyCode::Char('e') => app.queue_selected(true),
+                            KeyCode::Char('x') | KeyCode::Delete => {
+                                app.remove_selected_from_queue();
+                            }
                             KeyCode::Char('C') => {
                                 app.queue.clear();
+                                app.queue_original = None;
+                                app.shuffle = false;
                                 app.queue_idx = None;
                                 app.needs_sixel_clear = !app.kitty_gfx;
-                                app.set_status("Queue cleared", false);
+                                app.set_status(t("Queue cleared"), false);
                             }
-                            KeyCode::Char('s') => {
-                                app.shuffle = !app.shuffle;
-                                app.set_status(
-                                    if app.shuffle { "Shuffle on" } else { "Shuffle off" },
-                                    false,
-                                );
-                            }
+                            KeyCode::Char('s') => app.toggle_shuffle(),
                             KeyCode::Char('r') => {
                                 app.repeat = match app.repeat {
                                     RepeatMode::Off => RepeatMode::All,
@@ -3405,6 +3711,241 @@ mod tests {
         let ids: Vec<&str> = queue.iter().map(|t| t.id.as_str()).collect();
         assert_eq!(ids, vec!["seed", "next1", "next2"]);
     }
+
+    #[test]
+    fn shuffle_keeps_current_first_and_has_no_repeats() {
+        let mk = |id: &str| Track {
+            id: id.to_owned(),
+            title: id.to_owned(),
+            artist: "A".to_owned(),
+            duration: "3:00".to_owned(),
+            thumb_url: None,
+            local_path: None,
+        };
+        let mut queue: Vec<Track> = (0..10).map(|i| mk(&format!("t{i}"))).collect();
+        shuffle_queue_keeping_current_first(&mut queue, 4, 0xDEAD_BEEF_CAFE_BABEu64);
+        assert_eq!(queue[0].id, "t4");
+        let mut ids: Vec<&str> = queue.iter().map(|t| t.id.as_str()).collect();
+        ids.sort_unstable();
+        let mut expected: Vec<String> = (0..10).map(|i| format!("t{i}")).collect();
+        expected.sort_unstable();
+        let expected_ref: Vec<&str> = expected.iter().map(String::as_str).collect();
+        assert_eq!(ids, expected_ref);
+    }
+
+    #[test]
+    fn skip_after_failure_stops_at_three_and_respects_repeat_one() {
+        assert_eq!(should_skip_after_failure(0, RepeatMode::Off, true), (1, true));
+        assert_eq!(should_skip_after_failure(1, RepeatMode::Off, true), (2, true));
+        assert_eq!(should_skip_after_failure(2, RepeatMode::Off, true), (3, false));
+        assert_eq!(should_skip_after_failure(0, RepeatMode::One, true), (1, false));
+        assert_eq!(should_skip_after_failure(0, RepeatMode::Off, false), (1, false));
+    }
+
+    #[test]
+    fn remove_queue_track_updates_index_and_original_order() {
+        let mk = |id: &str| Track {
+            id: id.to_owned(),
+            title: id.to_owned(),
+            artist: "A".to_owned(),
+            duration: "3:00".to_owned(),
+            thumb_url: None,
+            local_path: None,
+        };
+        let mut queue = vec![mk("a"), mk("b"), mk("c")];
+        let mut orig = Some(vec![mk("c"), mk("b"), mk("a")]);
+        let mut idx = Some(1);
+        // Removing the currently playing track is a no-op.
+        assert!(remove_queue_track(&mut queue, &mut orig, &mut idx, 1).is_none());
+        // Removing a track before current shifts queue_idx down by 1.
+        let gone = remove_queue_track(&mut queue, &mut orig, &mut idx, 0).expect("removed a");
+        assert_eq!(gone.id, "a");
+        assert_eq!(idx, Some(0));
+        assert_eq!(queue.iter().map(|t| t.id.as_str()).collect::<Vec<_>>(), vec!["b", "c"]);
+        assert_eq!(
+            orig.as_ref().unwrap().iter().map(|t| t.id.as_str()).collect::<Vec<_>>(),
+            vec!["c", "b"]
+        );
+    }
+
+    #[test]
+    fn live_search_drops_stale_answers_and_appends_below_suggestions() {
+        let mk_track = |id: &str| {
+            ListRow::Track(Track {
+                id: id.to_owned(),
+                title: id.to_owned(),
+                artist: "A".to_owned(),
+                duration: "3:00".to_owned(),
+                thumb_url: None,
+                local_path: None,
+            })
+        };
+        let mut rows = Vec::new();
+        let mut suggested = 0;
+        let mut complete = false;
+        let mut reset_sel = false;
+        let mut status = None;
+        let mut clear_busy = false;
+
+        // Suggestions for seq 2 arrive and populate rows.
+        assert!(apply_search_found(
+            &mut rows, 2, &mut suggested, &mut complete, false, false, 2, true,
+            Ok(vec![mk_track("s1"), mk_track("s2")]), 90, &mut reset_sel, &mut status, &mut clear_busy
+        ));
+        assert!(reset_sel);
+        assert_eq!(suggested, 2);
+
+        // Older suggestion seq 1 is ignored.
+        assert!(!apply_search_found(
+            &mut rows, 2, &mut suggested, &mut complete, false, false, 1, true,
+            Ok(vec![mk_track("old")]), 120, &mut reset_sel, &mut status, &mut clear_busy
+        ));
+        assert_eq!(rows.len(), 2);
+
+        // Full search seq 2 appends new songs BELOW s1/s2 without moving existing rows.
+        assert!(apply_search_found(
+            &mut rows, 2, &mut suggested, &mut complete, false, false, 2, false,
+            Ok(vec![mk_track("s2"), mk_track("f1")]), 300, &mut reset_sel, &mut status, &mut clear_busy
+        ));
+        assert!(complete);
+        assert!(!reset_sel);
+        assert!(clear_busy);
+        let ids: Vec<&str> = rows
+            .iter()
+            .filter_map(|r| match r {
+                ListRow::Track(t) => Some(t.id.as_str()),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(ids, vec!["s1", "s2", "f1"]);
+
+        // Late suggestion arriving after complete results is ignored.
+        assert!(!apply_search_found(
+            &mut rows, 2, &mut suggested, &mut complete, false, false, 2, true,
+            Ok(vec![mk_track("late")]), 400, &mut reset_sel, &mut status, &mut clear_busy
+        ));
+        assert_eq!(rows.len(), 3);
+    }
+}
+
+const SUGGEST_DELAY: Duration = Duration::from_millis(120);
+const SETTLE_DELAY: Duration = Duration::from_millis(700);
+
+#[allow(clippy::too_many_arguments)]
+fn apply_search_found(
+    rows: &mut Vec<ListRow>,
+    cur_seq: u64,
+    suggested: &mut u64,
+    complete: &mut bool,
+    query_empty: bool,
+    in_sub_view: bool,
+    seq: u64,
+    quick: bool,
+    result: Result<Vec<ListRow>, String>,
+    ms: u128,
+    reset_sel: &mut bool,
+    new_status: &mut Option<(String, bool)>,
+    clear_busy: &mut bool,
+) -> bool {
+    *reset_sel = false;
+    *new_status = None;
+    *clear_busy = false;
+    match result {
+        // Suggestions for a slightly older query still beat an outdated list, but never go
+        // backwards and never disturb complete results.
+        Ok(next_rows) if quick => {
+            if *complete || seq <= *suggested || next_rows.is_empty() || query_empty || in_sub_view {
+                return false;
+            }
+            *suggested = seq;
+            let count = next_rows.len();
+            *rows = next_rows;
+            *reset_sel = true;
+            *clear_busy = true;
+            *new_status = Some((format!("{count} suggestions · {ms} ms"), false));
+            true
+        }
+        Ok(songs) if seq == cur_seq && !in_sub_view => {
+            *complete = true;
+            *clear_busy = true;
+            // Add below the suggestions already shown, so nothing moves under the cursor.
+            let keep = *suggested == seq;
+            if !keep {
+                rows.clear();
+                *reset_sel = true;
+            }
+            for s in songs {
+                let ListRow::Track(t) = &s else {
+                    continue;
+                };
+                if !rows
+                    .iter()
+                    .any(|r| matches!(r, ListRow::Track(x) if x.id == t.id))
+                {
+                    rows.push(s);
+                }
+            }
+            *new_status = Some((format!("{} items · {ms} ms", rows.len()), false));
+            true
+        }
+        Err(e) if seq == cur_seq && !quick && !in_sub_view && *suggested != seq => {
+            rows.clear();
+            *reset_sel = true;
+            *clear_busy = true;
+            *new_status = Some((truncate_w(&e, 40), true));
+            true
+        }
+        _ => false,
+    }
+}
+
+fn remove_queue_track(
+    queue: &mut Vec<Track>,
+    queue_original: &mut Option<Vec<Track>>,
+    queue_idx: &mut Option<usize>,
+    at: usize,
+) -> Option<Track> {
+    if at >= queue.len() || Some(at) == *queue_idx {
+        return None;
+    }
+    let gone = queue.remove(at);
+    if let Some(orig) = queue_original.as_mut() {
+        if let Some(i) = orig.iter().position(|t| t.id == gone.id) {
+            orig.remove(i);
+        }
+    }
+    if let Some(idx) = queue_idx.as_mut() {
+        if at < *idx {
+            *idx -= 1;
+        }
+    }
+    Some(gone)
+}
+
+const MAX_CONSECUTIVE_FAILURES: u32 = 3;
+
+fn should_skip_after_failure(failures_so_far: u32, repeat: RepeatMode, has_next: bool) -> (u32, bool) {
+    let next_count = failures_so_far.saturating_add(1);
+    let do_skip = next_count < MAX_CONSECUTIVE_FAILURES && repeat != RepeatMode::One && has_next;
+    (next_count, do_skip)
+}
+
+fn shuffle_queue_keeping_current_first(queue: &mut Vec<Track>, cur_idx: usize, mut seed: u64) {
+    if queue.len() <= 1 || cur_idx >= queue.len() {
+        return;
+    }
+    let current = queue.remove(cur_idx);
+    if seed == 0 {
+        seed = 1;
+    }
+    for i in (1..queue.len()).rev() {
+        seed ^= seed << 13;
+        seed ^= seed >> 7;
+        seed ^= seed << 17;
+        let j = (seed % (i as u64 + 1)) as usize;
+        queue.swap(i, j);
+    }
+    queue.insert(0, current);
 }
 
 fn merge_radio_tracks(queue: &mut Vec<Track>, radio: Vec<Track>) -> usize {

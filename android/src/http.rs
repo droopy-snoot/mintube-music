@@ -15,7 +15,7 @@ impl Client {
         Self
     }
     pub fn get(&self, url: &str) -> Request {
-        Request { url: url.to_owned(), headers: Vec::new() }
+        Request { url: url.to_owned(), headers: Vec::new(), timeout_ms: 15000 }
     }
     pub fn post(&self, url: &str) -> Request {
         self.get(url)
@@ -25,9 +25,16 @@ impl Client {
 pub struct Request {
     url: String,
     headers: Vec<(String, String)>,
+    timeout_ms: i32,
 }
 
 impl Request {
+    /// Give up on a silent server sooner than the default 15 s.
+    pub fn timeout(mut self, ms: i32) -> Self {
+        self.timeout_ms = ms;
+        self
+    }
+
     pub fn set(mut self, name: &str, value: &str) -> Self {
         self.headers.push((name.to_owned(), value.to_owned()));
         self
@@ -60,7 +67,7 @@ impl Request {
         let c = call!(env, url, "java/net/URL.openConnection()Ljava/net/URLConnection;").obj();
         fail("open")?;
         call!(env, c, "java/net/URLConnection.setConnectTimeout(I)V", 8000);
-        call!(env, c, "java/net/URLConnection.setReadTimeout(I)V", 15000);
+        call!(env, c, "java/net/URLConnection.setReadTimeout(I)V", self.timeout_ms);
         for (k, v) in &self.headers {
             call!(
                 env,

@@ -39,4 +39,5 @@
     <string name="save_failed">Não foi possível salvar</string>
     <string name="track_failed">Não foi possível tocar “%s”</string>
     <string name="channel">Reprodução</string>
+    <string name="profiles_failed">Não foi possível carregar seus perfis</string>
 </resources>

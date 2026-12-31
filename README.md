@@ -28,14 +28,16 @@
 
 ## Why MinTube Music?
 
-| Metric | Electron / Web | MinTube Music `v1.1.0` |
-| --- | --- | --- |
-| **Binary size** | `150–300+ MB` | **`1.57 MB`** (Windows) · **`2.3 MB`** (Linux) |
-| **Memory** | `250–500 MB` | **`~15 MB`** private RAM |
-| **Cold track resolve** | `1–5 s` (Python / `yt-dlp`) | **`205 ms`** median Linux (`162–602 ms`) · **`287 ms`** Windows |
-| **External runtimes** | Chromium / Python / Node | **None** — uses OS-native APIs directly |
-| **Album art** | Browser GPU compositor | **Lossless Kitty Graphics** (`kitty`/`ghostty`) + **RLE Sixel** (Windows Terminal/`foot`/`wezterm`) |
-| **Audio buffer** | Unbounded growth | **Sliding HTTP `Range` window** (`512 KB` back / `1 MB` ahead) |
+| Metric | Electron / Web | MinTube Music `v1.1.0` | Android `v1.0.0` |
+| --- | --- | --- | --- |
+| **Binary size** | `150–300+ MB` | **`1.57 MB`** (Windows) · **`2.3 MB`** (Linux) | **`2.2 MB`** APK covering three CPU types |
+| **Memory** | `250–500 MB` | **`~15 MB`** private RAM | **`~22 MB`** private RAM playing with the screen off · **`~40 MB`** on screen |
+| **Cold track resolve** | `1–5 s` (Python / `yt-dlp`) | **`479 ms`** median Linux (`423–716 ms`, HLS ADTS) · **`287 ms`** Windows | **`693 ms`** median (`632–1175 ms`) |
+| **External runtimes** | Chromium / Python / Node | **None** — uses OS-native APIs directly | **None** — system media player, codecs, and TLS; no Java or Kotlin code |
+| **Album art** | Browser GPU compositor | **Lossless Kitty Graphics** (`kitty`/`ghostty`) + **RLE Sixel** (Windows Terminal/`foot`/`wezterm`) | System image views, drawn by the phone's GPU |
+| **Audio buffer** | Unbounded growth | **Sliding HTTP `Range` window** (`512 KB` back / `1 MB` ahead) | **Whole song saved to disk in one burst**, then the network rests (`256 MB` cache) |
+
+<sub>Android figures come from an Android 15 x86-64 emulator, not a phone. Resolve is the time to look up a song and receive its first `16 KB`, over 21 songs.</sub>
 
 ---
 
