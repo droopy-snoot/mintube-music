@@ -11,7 +11,7 @@ Size: **S** an hour or so · **M** a session · **L** several sessions. Order in
 - [x] **Switch profile.** Account button lists every channel of the account, with a tick on the active one.
 - [x] **Session expiry.** Long-lived logins must refresh themselves; when they cannot, say so and offer to sign in again instead of "Could not load". (M)
 - [x] **Restore the queue** after the system kills the app: song, position, shuffle and repeat. (S)
-- [ ] **Test matrix:** Android 8, 10, 13 and 17; Bluetooth headset; a phone call during playback; headphones unplugged. (M)
+- [x] **Test matrix.** Android 8, 10, 13 and 17 (16 KB pages) on emulators; Bluetooth earbuds, sudden disconnect and a phone call on a real phone. Signing in needs a reasonably recent Android System WebView: Google's page stays half empty on version 74 (2019).
 - [ ] **One-hour battery run** on a real phone, compared with the official app. Publish the numbers, whatever they are. (S)
 - [x] **Segmented (HLS) fallback** when YouTube refuses the direct file after the first megabyte, as already seen on desktop. (M)
 

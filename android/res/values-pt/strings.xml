@@ -41,4 +41,5 @@
     <string name="channel">Reprodução</string>
     <string name="profiles_failed">Não foi possível carregar seus perfis</string>
     <string name="sign_in_again">Sessão expirada. Toque para entrar de novo.</string>
+    <string name="no_webview">Para entrar é preciso o Android System WebView, que está ausente ou desativado.</string>
 </resources>
