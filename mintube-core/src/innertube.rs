@@ -1114,6 +1114,68 @@ pub fn tidy_audio_cache() {
     evict_audio_cache_in(&dir, AUDIO_CACHE_MAX_BYTES);
 }
 
+/// Pre-download the next HLS track straight into the 256 MB LRU disk cache for gapless transitions.
+/// Capped at 8 MiB per segment and aborts cleanly if `cancel` is set.
+pub fn prefetch_hls_to_cache(
+    agent: &crate::http::Client,
+    track_id: &str,
+    entry: &CachedUrl,
+    cancel: &std::sync::atomic::AtomicBool,
+) -> Result<(), String> {
+    use std::sync::atomic::Ordering;
+    const MAX_SEG_BYTES: u64 = 8 * 1024 * 1024;
+    if !is_safe_track_id(track_id) || cached_audio_for(track_id).is_some() {
+        return Ok(());
+    }
+    let Some(ref hls_url) = entry.hls_url else {
+        return Ok(());
+    };
+    let dir = audio_cache_dir();
+    if fs::symlink_metadata(&dir)
+        .map(|m| m.file_type().is_symlink())
+        .unwrap_or(false)
+    {
+        return Err("refusing to write symlinked audio cache dir".to_owned());
+    }
+    fs::create_dir_all(&dir).map_err(|e| format!("cache mkdir failed: {e}"))?;
+    let part = audio_cache_part_path(track_id).ok_or("invalid track id")?;
+    let res = (|| -> Result<(), String> {
+        let segs = fetch_hls_segments(agent, hls_url, &entry.user_agent)?;
+        let mut file = fs::File::create(&part).map_err(|e| format!("cache create failed: {e}"))?;
+        for seg in segs {
+            if cancel.load(Ordering::Relaxed) {
+                return Err("cancelled".to_owned());
+            }
+            let resp = agent
+                .get(&seg.url)
+                .set("User-Agent", &entry.user_agent)
+                .call()
+                .map_err(|e| format!("prefetch failed: {e}"))?;
+            let status = resp.status();
+            if status >= 400 {
+                return Err(format!("prefetch HTTP {status}"));
+            }
+            let mut raw = Vec::new();
+            resp.into_reader()
+                .take(MAX_SEG_BYTES)
+                .read_to_end(&mut raw)
+                .map_err(|e| format!("prefetch read failed: {e}"))?;
+            let adts = strip_id3v2(&raw);
+            file.write_all(adts).map_err(|e| format!("prefetch write failed: {e}"))?;
+        }
+        drop(file);
+        if cancel.load(Ordering::Relaxed) {
+            return Err("cancelled".to_owned());
+        }
+        commit_audio_cache_part(track_id, "aac", &part)?;
+        Ok(())
+    })();
+    if res.is_err() {
+        let _ = fs::remove_file(&part);
+    }
+    res
+}
+
 pub fn local_download_for(id: &str) -> Option<PathBuf> {
     let dir = download_dir();
     let rd = fs::read_dir(&dir).ok()?;
