@@ -1093,6 +1093,31 @@ impl App {
         }
     }
 
+    fn remove_selected_from_queue(&mut self) {
+        if self.source != Source::Queue || self.sub_view.is_some() {
+            return;
+        }
+        let Some(at) = self.list_state.selected() else {
+            return;
+        };
+        if Some(at) == self.queue_idx {
+            self.set_status("Can't remove playing track", false);
+            return;
+        }
+        let Some(gone) = remove_queue_track(
+            &mut self.queue,
+            &mut self.queue_original,
+            &mut self.queue_idx,
+            at,
+        ) else {
+            return;
+        };
+        self.list_state
+            .select((!self.queue.is_empty()).then_some(at.min(self.queue.len() - 1)));
+        self.prefetch_next_in_queue();
+        self.set_status(format!("Removed: {}", truncate_w(&gone.title, 24)), false);
+    }
+
     fn download_selected(&mut self) {
         let rows = self.visible_rows();
         let Some(idx) = self.list_state.selected() else {
@@ -2499,7 +2524,7 @@ fn draw_help(f: &mut ratatui::Frame, area: Rect) {
         row("g / G", "Top / Bottom", "+ / -", "Volume up / down"),
         row("Enter/l", "Play / Open", "m", "Mute toggle"),
         row("Esc/h", "Back", "s / r", "Shuffle / Repeat"),
-        row("S / /", "Search / Filter", "a / e / C", "Queue ops"),
+        row("S / /", "Search / Filter", "a/e/x/C", "Queue ops"),
         row("y / u", "Lyrics / Up Next", "d", "Save offline"),
         row("[ / ]", "Scroll lyrics", "L", "Refresh view"),
         row("K / ⚷", "Sign in / Account", "q", "Quit"),
@@ -3188,6 +3213,9 @@ pub fn run() -> io::Result<()> {
                             KeyCode::Char('m') => app.audio.toggle_mute(),
                             KeyCode::Char('a') => app.queue_selected(false),
                             KeyCode::Char('e') => app.queue_selected(true),
+                            KeyCode::Char('x') | KeyCode::Delete => {
+                                app.remove_selected_from_queue();
+                            }
                             KeyCode::Char('C') => {
                                 app.queue.clear();
                                 app.queue_original = None;
@@ -3471,6 +3499,55 @@ mod tests {
         assert_eq!(should_skip_after_failure(0, RepeatMode::One, true), (1, false));
         assert_eq!(should_skip_after_failure(0, RepeatMode::Off, false), (1, false));
     }
+
+    #[test]
+    fn remove_queue_track_updates_index_and_original_order() {
+        let mk = |id: &str| Track {
+            id: id.to_owned(),
+            title: id.to_owned(),
+            artist: "A".to_owned(),
+            duration: "3:00".to_owned(),
+            thumb_url: None,
+            local_path: None,
+        };
+        let mut queue = vec![mk("a"), mk("b"), mk("c")];
+        let mut orig = Some(vec![mk("c"), mk("b"), mk("a")]);
+        let mut idx = Some(1);
+        // Removing the currently playing track is a no-op.
+        assert!(remove_queue_track(&mut queue, &mut orig, &mut idx, 1).is_none());
+        // Removing a track before current shifts queue_idx down by 1.
+        let gone = remove_queue_track(&mut queue, &mut orig, &mut idx, 0).expect("removed a");
+        assert_eq!(gone.id, "a");
+        assert_eq!(idx, Some(0));
+        assert_eq!(queue.iter().map(|t| t.id.as_str()).collect::<Vec<_>>(), vec!["b", "c"]);
+        assert_eq!(
+            orig.as_ref().unwrap().iter().map(|t| t.id.as_str()).collect::<Vec<_>>(),
+            vec!["c", "b"]
+        );
+    }
+}
+
+fn remove_queue_track(
+    queue: &mut Vec<Track>,
+    queue_original: &mut Option<Vec<Track>>,
+    queue_idx: &mut Option<usize>,
+    at: usize,
+) -> Option<Track> {
+    if at >= queue.len() || Some(at) == *queue_idx {
+        return None;
+    }
+    let gone = queue.remove(at);
+    if let Some(orig) = queue_original.as_mut() {
+        if let Some(i) = orig.iter().position(|t| t.id == gone.id) {
+            orig.remove(i);
+        }
+    }
+    if let Some(idx) = queue_idx.as_mut() {
+        if at < *idx {
+            *idx -= 1;
+        }
+    }
+    Some(gone)
 }
 
 const MAX_CONSECUTIVE_FAILURES: u32 = 3;
