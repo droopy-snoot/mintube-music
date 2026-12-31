@@ -149,15 +149,21 @@ EOF
     fi
   fi
 
-  # Register a scoped KWin 6 window rule so ONLY the mintube-music window uses the #131115 titlebar.
+  # Register a scoped KWin 6 window rule matching ONLY the MinTube Music Konsole window
+  # (by wmclass=konsole + title substring "MinTube Music") so Plasma's taskbar shows the
+  # MinTube Music icon (desktopfile=mintube-music) and uses the #131115 dark titlebar.
   if command -v kwriteconfig6 >/dev/null 2>&1; then
     KWIN_RULE_ID="7d4e2a10-9c3b-4f8a-b6e1-0a2b3c4d5e6f"
     KWIN_RC="${XDG_CONFIG_HOME:-${HOME}/.config}/kwinrulesrc"
     if [[ ! -L "${KWIN_RC}" ]]; then
-      kwriteconfig6 --file kwinrulesrc --group "${KWIN_RULE_ID}" --key Description "MinTube Music Dark Titlebar"
-      kwriteconfig6 --file kwinrulesrc --group "${KWIN_RULE_ID}" --key wmclass "mintube-music"
+      kwriteconfig6 --file kwinrulesrc --group "${KWIN_RULE_ID}" --key Description "MinTube Music KDE Integration"
+      kwriteconfig6 --file kwinrulesrc --group "${KWIN_RULE_ID}" --key wmclass "konsole"
       kwriteconfig6 --file kwinrulesrc --group "${KWIN_RULE_ID}" --key wmclasscomplete false
-      kwriteconfig6 --file kwinrulesrc --group "${KWIN_RULE_ID}" --key wmclassmatch 1
+      kwriteconfig6 --file kwinrulesrc --group "${KWIN_RULE_ID}" --key wmclassmatch 2
+      kwriteconfig6 --file kwinrulesrc --group "${KWIN_RULE_ID}" --key title "MinTube Music"
+      kwriteconfig6 --file kwinrulesrc --group "${KWIN_RULE_ID}" --key titlematch 2
+      kwriteconfig6 --file kwinrulesrc --group "${KWIN_RULE_ID}" --key desktopfile "mintube-music"
+      kwriteconfig6 --file kwinrulesrc --group "${KWIN_RULE_ID}" --key desktopfilerule 2
       kwriteconfig6 --file kwinrulesrc --group "${KWIN_RULE_ID}" --key decocolor "MinTubeMusic"
       kwriteconfig6 --file kwinrulesrc --group "${KWIN_RULE_ID}" --key decocolorrule 2
       CUR_ORDER=""
@@ -191,9 +197,10 @@ if [[ -f "${SRC_DESKTOP}" && ! -L "${SRC_DESKTOP}" ]]; then
   else
     EXEC_LINE="Exec=${EXEC_BIN}"
   fi
+  ICON_LINE="Icon=${ICON_DIR}/mintube-music.png"
   TMP_DESKTOP="$(mktemp "${APP_DIR}/.mintube-music.desktop.XXXXXX")"
   trap 'rm -f "${TMP_DESKTOP:-}"' EXIT
-  EXEC_LINE="${EXEC_LINE}" awk '{ if ($0 == "Exec=mintube-music") print ENVIRON["EXEC_LINE"]; else print }' "${SRC_DESKTOP}" > "${TMP_DESKTOP}"
+  EXEC_LINE="${EXEC_LINE}" ICON_LINE="${ICON_LINE}" awk '{ if ($0 == "Exec=mintube-music") print ENVIRON["EXEC_LINE"]; else if ($0 == "Icon=mintube-music") print ENVIRON["ICON_LINE"]; else print }' "${SRC_DESKTOP}" > "${TMP_DESKTOP}"
   chmod 644 "${TMP_DESKTOP}"
   mv -f "${TMP_DESKTOP}" "${APP_DIR}/mintube-music.desktop"
   trap - EXIT

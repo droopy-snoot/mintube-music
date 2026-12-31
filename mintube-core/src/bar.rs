@@ -12,12 +12,14 @@ impl BarHandle {
         let clean: String = title
             .chars()
             .filter(|c| !c.is_control())
-            .take(128)
+            .take(110)
             .collect();
-        let label = if clean.is_empty() {
-            "MinTube Music"
+        let label = if clean.is_empty() || clean == "MinTube Music" {
+            "MinTube Music".to_owned()
+        } else if clean.contains("MinTube Music") {
+            clean
         } else {
-            clean.as_str()
+            format!("{clean} · MinTube Music")
         };
         let mut out = std::io::stdout();
         let _ = write!(out, "\x1b]2;{label}\x07");
