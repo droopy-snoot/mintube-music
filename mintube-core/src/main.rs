@@ -7,7 +7,6 @@ mod i18n;
 mod img;
 mod innertube;
 mod likes;
-#[cfg(test)] // Only used on Android for now.
 mod recent;
 mod sixel;
 mod tui;

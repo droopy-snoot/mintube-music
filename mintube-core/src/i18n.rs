@@ -62,6 +62,8 @@ pub fn t_for(lang: Lang, key: &'static str) -> &'static str {
         "Resolving…" => "Preparando…",
         "Healing stream…" => "Recuperando áudio…",
         "Press S to search" => "Pressione S para buscar",
+        "Recent searches" => "Buscas recentes",
+        "[x] remove  [C] clear" => "[x] remover  [C] limpar",
         "Playing offline" => "Tocando offline",
         "Cached · disk" => "Cache · disco",
         "Nothing playing" => "Nada tocando",
@@ -104,6 +106,7 @@ pub fn t_for(lang: Lang, key: &'static str) -> &'static str {
         "Sign in / Account" => "Entrar / Conta",
         "Like / Unlike" => "Curtir / Descurtir",
         "Play / Shuffle all" => "Tocar / Aleatório",
+        "Forget searches" => "Apagar buscas",
         "Quit" => "Sair",
         "  Press any key to close" => "  Pressione qualquer tecla para fechar",
         // Login modal

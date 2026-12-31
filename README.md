@@ -150,6 +150,7 @@ Guest search works right away with no account. To unlock **Home, Playlists, Fav,
 | `[` / `]` / Wheel | Scroll lyrics | Hover + Scroll | Volume slider |
 | `?` / `q` | Help / Quit | `F` / Click **`♡`** | Like / unlike the playing song |
 | `P` / Click **Play all** | Play the open list, Fav or Downloads | `R` / Click **Shuffle all** | Shuffle and play it |
+| `x` / `C` | Remove one / all recent searches | `↑` / `↓` + `Enter` / Click | Run a recent search |
 
 ---
 
