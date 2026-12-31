@@ -4,9 +4,99 @@ use std::process::{Command, ExitCode};
 
 const APP_ID: &str = "mintube-music";
 const APP_TITLE: &str = "MinTube Music";
-const BG_HEX: &str = "#1A181B";
-const FG_HEX: &str = "#DEDCE0";
+const KONSOLE_PROFILE: &str = "MinTubeMusic";
+const BG_HEX: &str = "#131115";
+const FG_HEX: &str = "#F2F0F5";
 const CURSOR_HEX: &str = "#2DD4BF";
+
+const KONSOLE_COLORSCHEME: &str = "\
+[Background]
+Color=19,17,21
+
+[BackgroundFaint]
+Color=19,17,21
+
+[BackgroundIntense]
+Color=28,25,31
+
+[Foreground]
+Color=242,240,245
+
+[ForegroundFaint]
+Color=164,157,173
+
+[ForegroundIntense]
+Color=255,255,255
+
+[General]
+Blur=false
+ColorRandomization=false
+Description=MinTube Music
+Opacity=1
+";
+
+const KONSOLE_PROFILE_INI: &str = "\
+[Appearance]
+ColorScheme=MinTubeMusic
+
+[General]
+Icon=mintube-music
+LocalTabTitleFormat=MinTube Music
+Name=MinTubeMusic
+ShowTerminalSizeHint=false
+TerminalColumns=136
+TerminalRows=36
+TerminalMargin=0
+
+[Scrolling]
+HistoryMode=0
+ScrollBarPosition=2
+
+[Terminal Features]
+BlinkingCursorEnabled=false
+";
+
+fn ensure_konsole_profile() {
+    let base = std::env::var_os("XDG_DATA_HOME")
+        .map(PathBuf::from)
+        .filter(|p| p.is_absolute())
+        .or_else(|| {
+            std::env::var_os("HOME")
+                .map(PathBuf::from)
+                .filter(|p| p.is_absolute())
+                .map(|h| h.join(".local").join("share"))
+        });
+    let Some(dir) = base.map(|b| b.join("konsole")) else {
+        return;
+    };
+    if std::fs::symlink_metadata(&dir)
+        .map(|m| m.file_type().is_symlink())
+        .unwrap_or(false)
+    {
+        return;
+    }
+    if std::fs::create_dir_all(&dir).is_err() {
+        return;
+    }
+    for (name, content) in [
+        ("MinTubeMusic.colorscheme", KONSOLE_COLORSCHEME),
+        ("MinTubeMusic.profile", KONSOLE_PROFILE_INI),
+    ] {
+        let p = dir.join(name);
+        if std::fs::symlink_metadata(&p)
+            .map(|m| m.file_type().is_symlink())
+            .unwrap_or(false)
+        {
+            continue;
+        }
+        let unchanged = std::fs::read_to_string(&p)
+            .map(|cur| cur == content)
+            .unwrap_or(false);
+        if !unchanged {
+            let _ = std::fs::write(&p, content);
+        }
+    }
+}
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Terminal {
@@ -136,9 +226,27 @@ impl Terminal {
             Self::Konsole => {
                 a.extend([
                     "--nofork".into(),
+                    "--desktopfile".into(),
+                    APP_ID.into(),
                     "--hide-menubar".into(),
                     "--hide-tabbar".into(),
                     "--hide-toolbars".into(),
+                    "--profile".into(),
+                    KONSOLE_PROFILE.into(),
+                    "-p".into(),
+                    "ScrollBarPosition=2".into(),
+                    "-p".into(),
+                    "HistoryMode=0".into(),
+                    "-p".into(),
+                    "TerminalMargin=0".into(),
+                    "-p".into(),
+                    "ShowTerminalSizeHint=false".into(),
+                    "-p".into(),
+                    "BorderWhenActive=false".into(),
+                    "-p".into(),
+                    format!("Icon={APP_ID}"),
+                    "-p".into(),
+                    format!("ColorScheme={KONSOLE_PROFILE}"),
                     "-e".into(),
                     ytm_bin.into(),
                 ]);
@@ -367,6 +475,10 @@ pub fn run() -> ExitCode {
         return ExitCode::from(1);
     }
 
+    if !print_only && term == Terminal::Konsole {
+        ensure_konsole_profile();
+    }
+
     let args = term.build_args(&ytm_bin);
 
     if print_only {
@@ -415,9 +527,15 @@ mod tests {
         let args = Terminal::Konsole.build_args("/usr/local/bin/mintube-core");
         assert!(!args.iter().any(|a| a == "--frameless"));
         assert!(args.contains(&"--nofork".to_owned()));
+        assert!(args.contains(&"--desktopfile".to_owned()));
+        assert!(args.contains(&APP_ID.to_owned()));
         assert!(args.contains(&"--hide-menubar".to_owned()));
         assert!(args.contains(&"--hide-tabbar".to_owned()));
         assert!(args.contains(&"--hide-toolbars".to_owned()));
+        assert!(args.contains(&"ScrollBarPosition=2".to_owned()));
+        assert!(args.contains(&"HistoryMode=0".to_owned()));
+        assert!(args.contains(&"TerminalMargin=0".to_owned()));
+        assert!(args.contains(&format!("Icon={APP_ID}")));
         assert_eq!(args.get(args.len() - 2).map(String::as_str), Some("-e"));
         assert_eq!(args.last().map(String::as_str), Some("/usr/local/bin/mintube-core"));
     }

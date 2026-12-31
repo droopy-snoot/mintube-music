@@ -112,6 +112,88 @@ fn push_rle(out: &mut String, ch: u8, count: usize) {
     }
 }
 
+/// Query the terminal's actual cell dimensions `(cell_width_px, cell_height_px)` via `TIOCGWINSZ`.
+/// Falls back to `(10, 20)` on Windows or terminals that do not report pixel dimensions.
+pub fn query_cell_px() -> (u32, u32) {
+    #[cfg(unix)]
+    {
+        #[repr(C)]
+        struct WinSize {
+            ws_row: u16,
+            ws_col: u16,
+            ws_xpixel: u16,
+            ws_ypixel: u16,
+        }
+        #[cfg(any(target_os = "macos", target_os = "freebsd", target_os = "openbsd", target_os = "netbsd"))]
+        const TIOCGWINSZ: std::ffi::c_ulong = 0x4008_7468;
+        #[cfg(not(any(target_os = "macos", target_os = "freebsd", target_os = "openbsd", target_os = "netbsd")))]
+        const TIOCGWINSZ: std::ffi::c_ulong = 0x5413;
+
+        extern "C" {
+            fn ioctl(fd: std::ffi::c_int, request: std::ffi::c_ulong, ...) -> std::ffi::c_int;
+        }
+        let mut ws = WinSize {
+            ws_row: 0,
+            ws_col: 0,
+            ws_xpixel: 0,
+            ws_ypixel: 0,
+        };
+        let rc = unsafe { ioctl(1, TIOCGWINSZ, &mut ws as *mut WinSize) };
+        if rc == 0
+            && ws.ws_col > 0
+            && ws.ws_row > 0
+            && ws.ws_xpixel >= ws.ws_col.saturating_mul(4)
+            && ws.ws_ypixel >= ws.ws_row.saturating_mul(6)
+        {
+            let cw = (ws.ws_xpixel as u32 / ws.ws_col as u32).clamp(4, 48);
+            let ch = (ws.ws_ypixel as u32 / ws.ws_row as u32).clamp(8, 96);
+            return (cw, ch);
+        }
+    }
+    (10, 20)
+}
+
+/// Compute square album-art pixel size and exact occupied `(side_px, cols, rows)` for the given
+/// reserved cell rectangle and terminal cell pixel metrics.
+/// For Sixel, `side_px` is rounded down to a multiple of 6 (one Sixel band) so the image never
+/// overflows into adjacent rows (such as the animated waveform beneath the cover).
+pub fn compute_art_geometry(
+    area_w: u16,
+    area_h: u16,
+    cell_w: u32,
+    cell_h: u32,
+    kitty_gfx: bool,
+) -> (u32, u16, u16) {
+    let cw = cell_w.max(4);
+    let ch = cell_h.max(8);
+    let avail_cols = area_w.saturating_sub(2).max(2) as u32;
+    let avail_rows = area_h.max(1) as u32;
+    let max_w_px = avail_cols * cw;
+    let max_h_px = avail_rows * ch;
+    let raw_side = max_w_px.min(max_h_px);
+
+    if kitty_gfx {
+        let cols = (raw_side / cw).max(2).min(avail_cols) as u16;
+        let rows = (raw_side / ch).max(1).min(avail_rows) as u16;
+        let side = (cols as u32 * cw).min(rows as u32 * ch).clamp(48, 320);
+        (side, cols, rows)
+    } else {
+        let side = ((raw_side / 6) * 6).clamp(24, 300);
+        let cols = side.div_ceil(cw).min(area_w as u32) as u16;
+        let rows = side.div_ceil(ch).min(area_h as u32) as u16;
+        (side, cols, rows)
+    }
+}
+
+/// Compute square thumbnail pixel size that strictly fits inside a 2x1 picker cell slot.
+pub fn compute_mini_side_px(cell_w: u32, cell_h: u32, kitty_gfx: bool) -> u32 {
+    if kitty_gfx {
+        return 48;
+    }
+    let max_px = cell_h.max(8).min(cell_w.max(4) * 2);
+    ((max_px / 6) * 6).clamp(12, 24)
+}
+
 /// Returns true when the terminal supports the Kitty Graphics Protocol natively (true 32-bit RGBA).
 pub fn use_kitty_graphics() -> bool {
     if std::env::var_os("KITTY_WINDOW_ID").is_some()
@@ -345,5 +427,19 @@ mod tests {
         let k = encode_kitty(&img, 42, 2, 1);
         assert!(k.starts_with("\x1b_Ga=T,f=32,s=2,v=2,c=2,r=1,i=42,C=1,q=2,m=0;"));
         assert!(k.ends_with("\x1b\\"));
+    }
+
+    #[test]
+    fn art_geometry_fits_inside_cell_bounds_and_six_px_bands() {
+        for (cw, ch) in [(8u32, 16u32), (9, 19), (10, 20), (11, 23), (12, 24)] {
+            let (side, cols, rows) = compute_art_geometry(35, 10, cw, ch, false);
+            assert_eq!(side % 6, 0, "Sixel height must align to 6px bands");
+            assert!(side <= 10 * ch, "must not overflow vertically onto waveform");
+            assert!(side <= 33 * cw, "must leave horizontal padding inside right panel");
+            assert!(cols <= 35 && rows <= 10);
+            let mini = compute_mini_side_px(cw, ch, false);
+            assert_eq!(mini % 6, 0);
+            assert!(mini <= ch && mini <= cw * 2);
+        }
     }
 }
