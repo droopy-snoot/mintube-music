@@ -266,6 +266,8 @@ impl AudioEngine {
         if let Some(h) = self.worker.take() {
             let _ = h.join();
         }
+        self.shared.finished.store(false, Ordering::Relaxed);
+        self.shared.error.lock().unwrap_or_else(|e| e.into_inner()).take();
     }
 
     fn reset_shared(&mut self) -> (Arc<AtomicBool>, Arc<AudioShared>) {
