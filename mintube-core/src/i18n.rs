@@ -67,6 +67,8 @@ pub fn t_for(lang: Lang, key: &'static str) -> &'static str {
         "Nothing playing" => "Nada tocando",
         "Shuffle on" => "Aleatório ligado",
         "Shuffle off" => "Aleatório desligado",
+        "Play all" => "Tocar tudo",
+        "Shuffle all" => "Aleatório",
         "Queue cleared" => "Fila limpa",
         "Can't remove playing track" => "Música tocando agora",
         "No lyrics available" => "Sem letra para esta música",
@@ -101,6 +103,7 @@ pub fn t_for(lang: Lang, key: &'static str) -> &'static str {
         "Refresh view" => "Atualizar",
         "Sign in / Account" => "Entrar / Conta",
         "Like / Unlike" => "Curtir / Descurtir",
+        "Play / Shuffle all" => "Tocar / Aleatório",
         "Quit" => "Sair",
         "  Press any key to close" => "  Pressione qualquer tecla para fechar",
         // Login modal

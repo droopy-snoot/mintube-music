@@ -334,6 +334,8 @@ struct App {
     last_progress_area: Rect,
     last_volume_area: Rect,
     last_like_area: Rect,
+    last_play_all_area: Rect,
+    last_shuffle_all_area: Rect,
     likes: Likes,
     /// A like changed, so Fav is reloaded the next time it is opened.
     fav_stale: bool,
@@ -490,6 +492,8 @@ impl App {
             last_progress_area: Rect::default(),
             last_volume_area: Rect::default(),
             last_like_area: Rect::default(),
+            last_play_all_area: Rect::default(),
+            last_shuffle_all_area: Rect::default(),
             likes: Likes::default(),
             fav_stale: false,
             volume_hovered: false,
@@ -1172,47 +1176,63 @@ impl App {
         };
         match row {
             ListRow::Collection(c) => self.open_collection(c.browse_id, c.title),
-            ListRow::Track(track) => {
-                self.consecutive_failures = 0;
-                self.failed_track_id = None;
-                // One song from Search or Home starts a radio queue; playlists/albums play in order.
-                let start_radio = self.sub_view.is_none()
-                    && matches!(self.source, Source::Search | Source::Home);
-                let mut rest = None;
-                if self.source != Source::Queue {
-                    self.queue_seq += 1;
-                    self.queue_original = None;
-                    self.shuffle = false;
-                    if start_radio {
-                        self.queue = vec![track.clone()];
-                        self.queue_idx = Some(0);
-                    } else {
-                        let tracks: Vec<Track> = rows
-                            .into_iter()
-                            .filter_map(|r| match r {
-                                ListRow::Track(t) => Some(t),
-                                ListRow::Collection(_) => None,
-                            })
-                            .collect();
-                        let pos = tracks.iter().position(|t| t.id == track.id).unwrap_or(0);
-                        self.queue = tracks;
-                        self.queue_idx = Some(pos);
-                        rest = match self.sub_view {
-                            Some(ref sv) => sv.paging.next.clone(),
-                            None => self.paging[self.source.index()].next.clone(),
-                        };
-                    }
-                } else {
-                    self.queue_idx = self.queue.iter().position(|t| t.id == track.id);
+            ListRow::Track(track) => self.play_track(rows, track, false),
+        }
+    }
+
+    /// Plays `track`, with the songs of `rows` as the queue unless it is on screen already.
+    fn play_track(&mut self, rows: Vec<ListRow>, track: Track, shuffled: bool) {
+        self.consecutive_failures = 0;
+        self.failed_track_id = None;
+        // One song from Search or Home starts a radio queue; playlists/albums play in order.
+        let start_radio = self.sub_view.is_none()
+            && matches!(self.source, Source::Search | Source::Home);
+        let mut rest = None;
+        if self.source != Source::Queue {
+            self.queue_seq += 1;
+            self.queue_original = None;
+            self.shuffle = false;
+            if start_radio {
+                self.queue = vec![track.clone()];
+                self.queue_idx = Some(0);
+            } else {
+                let tracks = tracks_of(rows);
+                let pos = tracks.iter().position(|t| t.id == track.id).unwrap_or(0);
+                self.queue = tracks;
+                self.queue_idx = Some(pos);
+                if shuffled {
+                    self.shuffle = true;
+                    self.queue_original = Some(self.queue.clone());
+                    shuffle_queue_keeping_current_first(&mut self.queue, pos, shuffle_seed());
+                    self.queue_idx = Some(0);
                 }
-                self.start_track(track.clone());
-                if start_radio {
-                    self.spawn_radio(track.id);
-                }
-                if let Some(token) = rest {
-                    self.spawn_rest(token);
-                }
+                rest = match self.sub_view {
+                    Some(ref sv) => sv.paging.next.clone(),
+                    None => self.paging[self.source.index()].next.clone(),
+                };
             }
+        } else {
+            self.queue_idx = self.queue.iter().position(|t| t.id == track.id);
+        }
+        self.start_track(track.clone());
+        if start_radio {
+            self.spawn_radio(track.id);
+        }
+        if let Some(token) = rest {
+            self.spawn_rest(token);
+        }
+    }
+
+    /// Plays the whole list on screen, from its first song or shuffled from a random one.
+    fn play_all(&mut self, shuffled: bool) {
+        if !plays_whole_list(self.source, self.sub_view.is_some()) {
+            return;
+        }
+        let rows = self.visible_rows();
+        let tracks = tracks_of(rows.clone());
+        let at = if shuffled { random_index(shuffle_seed(), tracks.len()) } else { 0 };
+        if let Some(track) = tracks.get(at).cloned() {
+            self.play_track(rows, track, shuffled);
         }
     }
 
@@ -2634,14 +2654,43 @@ fn draw_main(f: &mut ratatui::Frame, area: Rect, app: &mut App, visible: &[ListR
     let hdr_w = chunks[0].width as usize;
     let left_t = truncate_w(&title, hdr_w.saturating_sub(24));
     let right_t = truncate_w(&status_txt, hdr_w.saturating_sub(left_t.width() + 6));
-    let gap = hdr_w.saturating_sub(2 + left_t.width() + right_t.width() + 2);
+    let mut gap = hdr_w.saturating_sub(2 + left_t.width() + right_t.width() + 2);
+    let mut title_line = vec![Span::styled(
+        format!("  {left_t}"),
+        Style::default().fg(FG).add_modifier(Modifier::BOLD),
+    )];
+    // "Play all" and "Shuffle all" follow the title of an open collection, as icons if the
+    // words do not fit.
+    app.last_play_all_area = Rect::default();
+    app.last_shuffle_all_area = Rect::default();
+    if app.sub_view.is_some() && visible.iter().any(|r| matches!(r, ListRow::Track(_))) {
+        let mut play = format!("▶ {}", t("Play all"));
+        let mut shuffle = format!("⇄ {}", t("Shuffle all"));
+        if gap < play.width() + shuffle.width() + 8 {
+            (play, shuffle) = (" ▶ ".to_owned(), " ⇄ ".to_owned());
+        }
+        // Three columns before each control, and two at least before the status.
+        let used = play.width() + shuffle.width() + 6;
+        if chunks[0].height > 1 && gap >= used + 2 {
+            let mut x = chunks[0].x + 2 + left_t.width() as u16;
+            for (label, hit) in [
+                (play, &mut app.last_play_all_area),
+                (shuffle, &mut app.last_shuffle_all_area),
+            ] {
+                x += 3;
+                *hit = Rect::new(x, chunks[0].y + 1, label.width() as u16, 1);
+                x += hit.width;
+                title_line.push(Span::raw("   "));
+                title_line.push(Span::styled(label, Style::default().fg(MINT_2)));
+            }
+            gap -= used;
+        }
+    }
+    title_line.push(Span::raw(" ".repeat(gap)));
+    title_line.push(Span::styled(format!("{right_t}  "), Style::default().fg(status_col)));
     let header = Paragraph::new(vec![
         Line::from(""),
-        Line::from(vec![
-            Span::styled(format!("  {left_t}"), Style::default().fg(FG).add_modifier(Modifier::BOLD)),
-            Span::raw(" ".repeat(gap)),
-            Span::styled(format!("{right_t}  "), Style::default().fg(status_col)),
-        ]),
+        Line::from(title_line),
         Line::from(Span::styled(
             format!("  {}", "─".repeat(hdr_w.saturating_sub(4))),
             Style::default().fg(LINE_COL),
@@ -3032,7 +3081,7 @@ fn draw_help(f: &mut ratatui::Frame, area: Rect) {
         row("y / u", t("Lyrics / Up Next"), "d", t("Save offline")),
         row("[ / ]", t("Scroll lyrics"), "L", t("Refresh view")),
         row("K / ⚷", t("Sign in / Account"), "q", t("Quit")),
-        row("F / ♥", t("Like / Unlike"), "", ""),
+        row("F / ♥", t("Like / Unlike"), "P / R", t("Play / Shuffle all")),
         Line::from(""),
         Line::from(Span::styled(t("  Press any key to close"), Style::default().fg(FG_DIM))),
     ])
@@ -3771,6 +3820,8 @@ pub fn run() -> io::Result<()> {
                                 app.set_status(t("Queue cleared"), false);
                             }
                             KeyCode::Char('s') => app.toggle_shuffle(),
+                            KeyCode::Char('P') => app.play_all(false),
+                            KeyCode::Char('R') => app.play_all(true),
                             KeyCode::Char('r') => {
                                 app.repeat = match app.repeat {
                                     RepeatMode::Off => RepeatMode::All,
@@ -3910,6 +3961,10 @@ pub fn run() -> io::Result<()> {
                                 app.open_login_modal();
                             } else if app.last_like_area.contains((me.column, me.row).into()) {
                                 app.toggle_like();
+                            } else if app.last_play_all_area.contains((me.column, me.row).into()) {
+                                app.play_all(false);
+                            } else if app.last_shuffle_all_area.contains((me.column, me.row).into()) {
+                                app.play_all(true);
                             } else if let Some(&(_, src)) = app
                                 .last_sidebar_rows
                                 .iter()
@@ -4069,6 +4124,23 @@ mod tests {
         let mut all = order(&queue);
         all.sort();
         assert_eq!(all, ["a", "b", "c", "d", "e"]);
+    }
+
+    #[test]
+    fn a_whole_list_is_played_from_a_collection_fav_or_downloads_only() {
+        for source in SOURCES {
+            let own = matches!(source, Source::Fav | Source::Downloads);
+            assert_eq!(plays_whole_list(source, false), own);
+            assert_eq!(plays_whole_list(source, true), source != Source::Queue);
+        }
+    }
+
+    #[test]
+    fn a_shuffled_start_can_be_any_song() {
+        // Clock seeds are odd, and a coarse clock gives multiples of a hundred.
+        let starts: HashSet<usize> = (0..200u64).map(|n| random_index(n * 100 | 1, 4)).collect();
+        assert_eq!(starts.len(), 4);
+        assert_eq!(random_index(7, 0), 0);
     }
 
     #[test]
@@ -4244,6 +4316,25 @@ const PAGE_ROWS: usize = 1000;
 const NEAR_END: usize = 15;
 /// Pages queued when a song of a long list is played: about 2,000 songs.
 const QUEUE_PAGES: usize = 20;
+
+fn tracks_of(rows: Vec<ListRow>) -> Vec<Track> {
+    rows.into_iter()
+        .filter_map(|r| match r {
+            ListRow::Track(t) => Some(t),
+            ListRow::Collection(_) => None,
+        })
+        .collect()
+}
+
+/// Whether "Play all" and "Shuffle all" work here: an open collection, Fav or Downloads.
+fn plays_whole_list(source: Source, in_sub_view: bool) -> bool {
+    source != Source::Queue && (in_sub_view || matches!(source, Source::Fav | Source::Downloads))
+}
+
+fn random_index(seed: u64, len: usize) -> usize {
+    // The low bits of a clock seed are not random enough, so take high ones of a product.
+    (seed.wrapping_mul(0x9E37_79B9_7F4A_7C15) >> 32) as usize % len.max(1)
+}
 
 fn matches_filter(row: &ListRow, filter: &str) -> bool {
     row.title().to_ascii_lowercase().contains(filter)

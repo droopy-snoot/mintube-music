@@ -149,6 +149,7 @@ Guest search works right away with no account. To unlock **Home, Playlists, Fav,
 | `y` / `u` | Toggle panel / Lyrics ↔ Up Next | Click lyric / bar | Exact seek |
 | `[` / `]` / Wheel | Scroll lyrics | Hover + Scroll | Volume slider |
 | `?` / `q` | Help / Quit | `F` / Click **`♡`** | Like / unlike the playing song |
+| `P` / Click **Play all** | Play the open list, Fav or Downloads | `R` / Click **Shuffle all** | Shuffle and play it |
 
 ---
 
