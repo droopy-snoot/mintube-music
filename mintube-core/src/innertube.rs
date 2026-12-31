@@ -1772,7 +1772,6 @@ pub fn fetch_radio(
 }
 
 /// Whether the signed-in user likes this song.
-#[cfg_attr(not(target_os = "android"), allow(dead_code))]
 pub fn fetch_liked(
     agent: &crate::http::Client,
     video_id: &str,
@@ -1834,7 +1833,6 @@ fn decode_key(key: &str) -> Vec<u8> {
 }
 
 /// Like a song, or take the like back.
-#[cfg_attr(not(target_os = "android"), allow(dead_code))]
 pub fn set_liked(
     agent: &crate::http::Client,
     video_id: &str,

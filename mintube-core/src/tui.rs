@@ -33,8 +33,10 @@ use crate::bar::BarHandle;
 use crate::browser_login::open_incognito_music;
 use crate::i18n::t;
 use crate::img::decode_to_square_rgba;
+use crate::likes::{Change, Likes, Sent};
 use crate::innertube::{
     cached_audio_for, download_track, ensure_visitor_data, fetch_browse_page, fetch_cover_bytes,
+    fetch_liked, set_liked,
     fetch_lyrics_data, fetch_mini_cover_bytes, fetch_radio, invalidate_cached_url,
     list_local_downloads, load_cache, load_cookie_header, load_volume_pct, local_download_for,
     make_agent, prefetch_hls_to_cache, resolve_track, resolve_track_excluding, save_volume_pct,
@@ -218,6 +220,9 @@ enum BgEvent {
     MiniCover(String, EncodedArt),
     Media(MediaControlEvent),
     Downloaded(Result<String, String>),
+    /// Whether a song is liked, for the profile with this number.
+    LikeKnown(u64, String, Result<bool, String>),
+    LikeSent(Change, Result<(), String>),
     AuthChecked {
         status: AuthStatus,
         rotated_cookie: Option<String>,
@@ -328,6 +333,10 @@ struct App {
     last_sidebar_rows: Vec<(u16, Source)>,
     last_progress_area: Rect,
     last_volume_area: Rect,
+    last_like_area: Rect,
+    likes: Likes,
+    /// A like changed, so Fav is reloaded the next time it is opened.
+    fav_stale: bool,
     volume_hovered: bool,
     bar: BarHandle,
     media: Option<MediaControls>,
@@ -480,6 +489,9 @@ impl App {
             last_sidebar_rows: Vec::new(),
             last_progress_area: Rect::default(),
             last_volume_area: Rect::default(),
+            last_like_area: Rect::default(),
+            likes: Likes::default(),
+            fav_stale: false,
             volume_hovered: false,
             bar: BarHandle::spawn(),
             media: None,
@@ -593,6 +605,7 @@ impl App {
                 self.sub_view = None;
                 self.open_seq += 1;
                 self.clear_library();
+                self.ask_like();
                 self.spawn_auth_refresh(false);
                 if matches!(
                     self.source,
@@ -709,7 +722,60 @@ impl App {
         self.set_status(format!("{} items", self.shown_list().0), false);
     }
 
+    fn signed_in(&self) -> bool {
+        self.cookie.is_some() && !matches!(self.auth_status, AuthStatus::Expired { .. })
+    }
+
+    /// Finds out whether the playing song is liked, unless that is known already.
+    fn ask_like(&mut self) {
+        if !self.signed_in() {
+            return;
+        }
+        let Some(id) = self.current.as_ref().map(|t| t.id.clone()) else {
+            return;
+        };
+        let Some(profile) = self.likes.ask(&id) else {
+            return;
+        };
+        let tx = self.tx.clone();
+        let vd = self.visitor_data.clone();
+        let cookie = self.cookie.clone();
+        let agent = Arc::clone(&self.http_client);
+        thread::spawn(move || {
+            let result = fetch_liked(&agent, &id, vd.as_deref(), cookie.as_deref());
+            let _ = tx.send(BgEvent::LikeKnown(profile, id, result));
+        });
+    }
+
+    fn toggle_like(&mut self) {
+        if !self.signed_in() {
+            self.set_status(t("Click ⚷ (or press K) to sign in"), true);
+            return;
+        }
+        let Some(id) = self.current.as_ref().map(|t| t.id.clone()) else {
+            return;
+        };
+        if let Some(change) = self.likes.toggle(&id) {
+            self.send_like(change);
+        }
+    }
+
+    fn send_like(&self, change: Change) {
+        let Some(cookie) = self.cookie.clone() else {
+            return;
+        };
+        let tx = self.tx.clone();
+        let vd = self.visitor_data.clone();
+        let agent = Arc::clone(&self.http_client);
+        thread::spawn(move || {
+            let result = set_liked(&agent, &change.id, change.liked, vd.as_deref(), &cookie);
+            let _ = tx.send(BgEvent::LikeSent(change, result));
+        });
+    }
+
     fn clear_library(&mut self) {
+        self.likes.forget();
+        self.fav_stale = false;
         for src in [Source::Home, Source::Playlists, Source::Fav, Source::Albums, Source::Artists] {
             self.lists[src.index()].clear();
             self.paging[src.index()] = Paging::default();
@@ -743,6 +809,10 @@ impl App {
         self.open_seq += 1;
         self.filter_text.clear();
         self.needs_sixel_clear = !self.kitty_gfx;
+        if src == Source::Fav && self.fav_stale {
+            self.lists[src.index()].clear();
+            self.paging[src.index()] = Paging::default();
+        }
         if src == Source::Downloads {
             self.lists[src.index()] = list_local_downloads();
             self.set_status(format!("{} offline", self.lists[src.index()].len()), false);
@@ -776,6 +846,9 @@ impl App {
         if self.cookie.is_none() && src != Source::Home {
             self.set_status("Click ⚷ (or press K) to sign in", true);
             return;
+        }
+        if src == Source::Fav {
+            self.fav_stale = false;
         }
         self.busy = true;
         self.set_status(t("Loading…"), false);
@@ -1145,6 +1218,7 @@ impl App {
 
     fn start_track(&mut self, track: Track) {
         self.current = Some(track.clone());
+        self.ask_like();
         self.lyrics_track_id = Some(track.id.clone());
         self.lyrics_lines.clear();
         self.lyrics_synced = false;
@@ -1692,6 +1766,28 @@ impl App {
                     self.busy = false;
                     self.set_status(truncate_w(&e, 40), true);
                 }
+                BgEvent::LikeKnown(profile, id, result) => {
+                    if let Some(change) = self.likes.fetched(profile, id, result.ok()) {
+                        self.send_like(change);
+                    }
+                }
+                BgEvent::LikeSent(change, result) => {
+                    match (self.likes.sent(change, result.is_ok()), result) {
+                        (Sent::Accepted(next), _) => {
+                            self.fav_stale = true;
+                            if let Some(change) = next {
+                                self.send_like(change);
+                            }
+                        }
+                        (Sent::Refused, Err(e)) => {
+                            self.set_status(t("Could not change the like"), true);
+                            if e == "HTTP 401" || e == "HTTP 403" {
+                                self.spawn_auth_refresh(false);
+                            }
+                        }
+                        _ => {}
+                    }
+                }
                 BgEvent::AuthChecked {
                     status,
                     rotated_cookie,
@@ -1740,6 +1836,11 @@ impl App {
                     self.cookie = Some(cookie);
                     let ok = matches!(status, AuthStatus::SignedIn { .. });
                     self.auth_status = status.clone();
+                    // Possibly another account.
+                    self.likes.forget();
+                    if ok {
+                        self.ask_like();
+                    }
                     if ok {
                         self.login_err = false;
                         let label = match &status {
@@ -2772,7 +2873,22 @@ fn draw_player_dock(
         width: (vol_part_w + 3) as u16,
         height: 1,
     };
-    let left_budget = w.saturating_sub(right_w + 10);
+    // A slot before the title, kept while the state is unknown so that the title does not move.
+    // Left out where the terminal is too narrow for it.
+    let heart_w = if app.signed_in() && app.current.is_some() && w >= right_w + 24 { 2 } else { 0 };
+    let liked = app.current.as_ref().and_then(|t| app.likes.get(&t.id));
+    let (heart, heart_col) = match liked {
+        _ if heart_w == 0 => ("", FG_DIM),
+        Some(true) => ("♥ ", MINT_2),
+        Some(false) => ("♡ ", FG_SOFT),
+        None => ("  ", FG_DIM),
+    };
+    app.last_like_area = if heart_w > 0 && liked.is_some() {
+        Rect { x: area.x + (2 + eq.width() + 2) as u16, y: area.y + 1, width: 2, height: 1 }
+    } else {
+        Rect::default()
+    };
+    let left_budget = w.saturating_sub(right_w + 10 + heart_w);
     let t_trunc = truncate_w(now_title, (left_budget * 60 / 100).max(12));
     let a_trunc = if now_artist.is_empty() {
         String::new()
@@ -2780,7 +2896,7 @@ fn draw_player_dock(
         truncate_w(now_artist, left_budget.saturating_sub(t_trunc.width() + 4))
     };
     let sep = if a_trunc.is_empty() { "" } else { "  ·  " };
-    let left_w = 2 + eq.width() + 2 + t_trunc.width() + sep.width() + a_trunc.width();
+    let left_w = 2 + eq.width() + 2 + heart_w + t_trunc.width() + sep.width() + a_trunc.width();
     let gap = w.saturating_sub(left_w + right_w);
     let vol_txt_col = if app.volume_hovered { FG } else { FG_DIM };
     let vol_bar_col = if snap.muted {
@@ -2798,6 +2914,7 @@ fn draw_player_dock(
                 .fg(if playing { MINT_2 } else { FG_DIM })
                 .bg(DOCK_BG),
         ),
+        Span::styled(heart, Style::default().fg(heart_col).bg(DOCK_BG)),
         Span::styled(
             t_trunc,
             Style::default()
@@ -2915,6 +3032,7 @@ fn draw_help(f: &mut ratatui::Frame, area: Rect) {
         row("y / u", t("Lyrics / Up Next"), "d", t("Save offline")),
         row("[ / ]", t("Scroll lyrics"), "L", t("Refresh view")),
         row("K / ⚷", t("Sign in / Account"), "q", t("Quit")),
+        row("F / ♥", t("Like / Unlike"), "", ""),
         Line::from(""),
         Line::from(Span::styled(t("  Press any key to close"), Style::default().fg(FG_DIM))),
     ])
@@ -3629,6 +3747,7 @@ pub fn run() -> io::Result<()> {
                             KeyCode::Char('n') => app.skip(1, false),
                             KeyCode::Char('p') => app.skip(-1, false),
                             KeyCode::Char('f') => app.audio.seek_relative(5),
+                            KeyCode::Char('F') => app.toggle_like(),
                             KeyCode::Char('b') => app.audio.seek_relative(-5),
                             KeyCode::Char('+') | KeyCode::Char('=') => {
                                 save_volume_pct(app.audio.adjust_volume(5));
@@ -3789,6 +3908,8 @@ pub fn run() -> io::Result<()> {
                                 }
                             } else if over_auth {
                                 app.open_login_modal();
+                            } else if app.last_like_area.contains((me.column, me.row).into()) {
+                                app.toggle_like();
                             } else if let Some(&(_, src)) = app
                                 .last_sidebar_rows
                                 .iter()
