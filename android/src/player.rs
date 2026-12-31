@@ -53,6 +53,35 @@ pub struct Saved {
     repeat: Repeat,
 }
 
+/// `Saved` without copying the songs.
+#[derive(Serialize)]
+struct Saving<'a> {
+    queue: &'a [Track],
+    original: &'a Option<Vec<Track>>,
+    pos: usize,
+    at: i64,
+    repeat: Repeat,
+}
+
+/// Newer place in the saved queue with this fingerprint.
+#[derive(Serialize, Deserialize)]
+pub struct Place {
+    queue: u64,
+    pos: usize,
+    at: i64,
+    repeat: Repeat,
+}
+
+fn fingerprint(queue: &[Track], original: &Option<Vec<Track>>) -> u64 {
+    use std::hash::{DefaultHasher, Hash, Hasher};
+    let mut h = DefaultHasher::new();
+    for list in [Some(queue), original.as_deref()] {
+        list.map_or(0, <[Track]>::len).hash(&mut h);
+        list.into_iter().flatten().for_each(|t| (&t.id, &t.duration).hash(&mut h));
+    }
+    h.finish()
+}
+
 /// Keeps the CPU up, with a hard timeout, only while a song is being fetched or started.
 pub struct Awake;
 static AWAKE: Mutex<(u32, Option<Global>)> = Mutex::new((0, None));
@@ -151,6 +180,8 @@ pub struct Player {
     pub dirty: bool,
     /// Changes whenever another list starts playing.
     pub list: u64,
+    /// Fingerprint of the queue on disk.
+    saved: Option<u64>,
 }
 
 impl Player {
@@ -176,6 +207,7 @@ impl Player {
             foreground: false,
             dirty: false,
             list: 0,
+            saved: None,
         }
     }
 
@@ -224,13 +256,13 @@ impl Player {
         if track.duration.is_empty() && dur > 0 {
             track.duration = clock(dur); // Suggestions come without one.
         }
-        fetch::save_queue(&Saved {
-            queue: self.queue.clone(),
-            original: self.original.clone(),
-            pos: self.pos,
-            at,
-            repeat: self.repeat,
-        });
+        let (pos, repeat) = (self.pos, self.repeat);
+        let print = fingerprint(&self.queue, &self.original);
+        if self.saved != Some(print) {
+            let all = Saving { queue: &self.queue, original: &self.original, pos, at, repeat };
+            self.saved = fetch::save_queue(&all).then_some(print);
+        }
+        fetch::save_place(&Place { queue: print, pos, at, repeat });
     }
 
     /// Bring back the last queue, paused. Nothing is fetched until the user presses play.
@@ -238,7 +270,15 @@ impl Player {
         if !self.queue.is_empty() {
             return;
         }
-        let Some(s) = fetch::load_queue().filter(|s| s.pos < s.queue.len()) else { return };
+        let (Some(mut s), place) = fetch::load_queue() else { return };
+        let print = fingerprint(&s.queue, &s.original);
+        if let Some(p) = place.filter(|p| p.queue == print) {
+            (s.pos, s.at, s.repeat) = (p.pos, p.at, p.repeat);
+        }
+        if s.pos >= s.queue.len() {
+            return;
+        }
+        self.saved = Some(print);
         self.queue = s.queue;
         self.original = s.original;
         self.pos = s.pos;

@@ -12,7 +12,7 @@ use std::time::{Duration, SystemTime};
 
 use crate::http::Client;
 use crate::innertube::{self, ListRow, ResolverCache, Track};
-use crate::player::Saved;
+use crate::player::{Place, Saved};
 use crate::{post, Ev};
 
 const CHUNK: u64 = 1024 * 1024;
@@ -59,15 +59,32 @@ fn queue_path() -> PathBuf {
     PathBuf::from(std::env::var_os("HOME").unwrap_or_default()).join("queue.json")
 }
 
-pub fn save_queue(q: &Saved) {
-    let (path, tmp) = (queue_path(), queue_path().with_extension("tmp"));
-    if let Ok(json) = serde_json::to_vec(q) {
-        let _ = fs::write(&tmp, json).and_then(|()| fs::rename(&tmp, &path));
-    }
+/// The songs, which can be thousands, so only written when they change.
+pub fn save_queue(q: &impl serde::Serialize) -> bool {
+    write_json(&queue_path(), q)
 }
 
-pub fn load_queue() -> Option<Saved> {
-    serde_json::from_slice(&fs::read(queue_path()).ok()?).ok()
+/// Where the queue is, written much more often.
+pub fn save_place(p: &Place) {
+    write_json(&queue_path().with_file_name("place.json"), p);
+}
+
+fn write_json(path: &Path, value: &impl serde::Serialize) -> bool {
+    let tmp = path.with_extension("tmp");
+    let write = || {
+        let mut f = std::io::BufWriter::new(fs::File::create(&tmp)?);
+        serde_json::to_writer(&mut f, value)?;
+        std::io::Write::flush(&mut f)?;
+        fs::rename(&tmp, path)
+    };
+    write().is_ok()
+}
+
+pub fn load_queue() -> (Option<Saved>, Option<Place>) {
+    let read = |p: PathBuf| fs::read(p).ok();
+    let queue = read(queue_path()).and_then(|b| serde_json::from_slice(&b).ok());
+    let place = read(queue_path().with_file_name("place.json")).and_then(|b| serde_json::from_slice(&b).ok());
+    (queue, place)
 }
 
 // ---- Last seen tabs, so the app opens with content instead of a spinner ----
