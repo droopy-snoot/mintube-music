@@ -692,6 +692,18 @@ impl App {
         }
     }
 
+    /// Row count and paging id of the list on screen.
+    fn shown_list(&self) -> (usize, u64) {
+        match self.sub_view {
+            Some(ref sv) => (sv.rows.len(), sv.paging.id),
+            None => (self.lists[self.source.index()].len(), self.paging[self.source.index()].id),
+        }
+    }
+
+    fn show_count(&mut self) {
+        self.set_status(format!("{} items", self.shown_list().0), false);
+    }
+
     fn clear_library(&mut self) {
         for src in [Source::Home, Source::Playlists, Source::Fav, Source::Albums, Source::Artists] {
             self.lists[src.index()].clear();
@@ -1497,6 +1509,8 @@ impl App {
                     let done = apply_more(&mut self.lists, &mut self.paging, &mut self.sub_view, id, result);
                     if done == Some(false) {
                         self.set_status(t("Could not load more"), true);
+                    } else if done.is_some() && self.shown_list().1 == id {
+                        self.show_count();
                     }
                 }
                 BgEvent::Rest(seq, tracks) => {
@@ -3551,6 +3565,7 @@ pub fn run() -> io::Result<()> {
                             KeyCode::Esc | KeyCode::Backspace | KeyCode::Char('h') => {
                                 if app.sub_view.take().is_some() {
                                     app.open_seq += 1;
+                                    app.show_count();
                                     app.list_state.select(Some(0));
                                     app.needs_sixel_clear = !app.kitty_gfx;
                                 }
