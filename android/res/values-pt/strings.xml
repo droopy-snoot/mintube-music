@@ -40,4 +40,5 @@
     <string name="track_failed">Não foi possível tocar “%s”</string>
     <string name="channel">Reprodução</string>
     <string name="profiles_failed">Não foi possível carregar seus perfis</string>
+    <string name="sign_in_again">Sessão expirada. Toque para entrar de novo.</string>
 </resources>

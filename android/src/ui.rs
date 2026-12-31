@@ -5,12 +5,13 @@ use std::collections::HashMap;
 use std::sync::Mutex;
 use std::thread;
 
-use crate::auth::{self, AccountProfile, AuthStatus, SelectedProfile};
+use crate::auth::{self, AccountProfile, SelectedProfile};
 use crate::fetch::{self, lock};
 use crate::innertube::{self, ListRow, LyricsData, Track, CLIENTS};
 use crate::jni::{Env, Global, Obj};
 use crate::player::{system_service, Cmd, Player, Repeat, HERO_PX};
 use crate::r::{color, drawable, id, layout, string};
+use crate::session::{self, Health};
 use crate::{art, cancel, context, later, post, runnable, text, toast, Ev, Timer};
 
 const VISIBLE: i32 = 0;
@@ -243,6 +244,10 @@ pub struct Ui {
     suggested: u64,
     complete: bool,
     profiles: Vec<AccountProfile>,
+    /// YouTube ended the session; the library needs a new sign-in.
+    expired: bool,
+    /// Profile in use before signing in again, kept if the new session has it too.
+    previous: Option<SelectedProfile>,
 }
 
 impl Ui {
@@ -269,6 +274,8 @@ impl Ui {
             suggested: 0,
             complete: false,
             profiles: Vec::new(),
+            expired: false,
+            previous: None,
         }
     }
 
@@ -361,16 +368,7 @@ impl Ui {
                     self.tick(env, p);
                 }
             }
-            Ev::Auth(status) => {
-                let msg = match status {
-                    AuthStatus::SignedIn { account_name, .. } => {
-                        account_name.unwrap_or_else(|| text(env, string::SIGNED_IN))
-                    }
-                    AuthStatus::Expired { .. } => text(env, string::SESSION_EXPIRED),
-                    AuthStatus::Guest => return,
-                };
-                toast(env, &msg);
-            }
+            Ev::Session(health, announce) => self.session_checked(env, health, announce),
             Ev::Saved(id, ok) => {
                 toast(env, &text(env, if ok { string::SAVED } else { string::SAVE_FAILED }));
                 if self.page == Some(Page::Tab(Tab::Offline)) {
@@ -504,7 +502,7 @@ impl Ui {
         let (q, search) = (self.query.clone(), self.search);
         thread::spawn(move || {
             let agent = innertube::make_agent();
-            let cookie = innertube::load_cookie_header();
+            let cookie = session::cookie();
             let cookie = cookie.as_deref();
             let visitor = fetch::visitor(cookie);
             let visitor = visitor.as_deref();
@@ -565,6 +563,33 @@ impl Ui {
         }
     }
 
+    fn on_library(&self) -> bool {
+        matches!(self.page, Some(Page::Tab(t)) if t != Tab::Home && t != Tab::Offline)
+    }
+
+    fn session_checked(&mut self, env: Env, health: Health, announce: bool) {
+        match health {
+            Health::SignedIn(name) => {
+                self.expired = false;
+                if announce {
+                    toast(env, &name.unwrap_or_else(|| text(env, string::SIGNED_IN)));
+                } else if self.on_library() && self.rows.is_empty() {
+                    let page = self.page.clone().unwrap();
+                    self.open(env, page, true); // It failed with the cookie that was just renewed.
+                }
+            }
+            Health::Rejected => {
+                let news = !std::mem::replace(&mut self.expired, true);
+                if self.on_library() && self.rows.is_empty() {
+                    self.status(env, string::SIGN_IN_AGAIN);
+                } else if (news || announce) && self.visible {
+                    toast(env, &text(env, string::SESSION_EXPIRED));
+                }
+            }
+            Health::Unknown => {}
+        }
+    }
+
     // ---- Browsing ----
 
     fn open(&mut self, env: Env, page: Page, refresh: bool) {
@@ -603,7 +628,7 @@ impl Ui {
         }
         thread::spawn(move || {
             let agent = innertube::make_agent();
-            let cookie = innertube::load_cookie_header();
+            let cookie = session::cookie();
             let cookie = cookie.as_deref();
             let visitor = fetch::visitor(cookie);
             let visitor = visitor.as_deref();
@@ -633,6 +658,24 @@ impl Ui {
     }
 
     fn rows_loaded(&mut self, env: Env, result: Result<Vec<ListRow>, String>) {
+        let refused = match &result {
+            Ok(rows) => rows.is_empty(),
+            Err(e) => session::refused(e),
+        };
+        if self.on_library() {
+            if refused {
+                // A session that ended looks like an empty library: keep the rows we have and ask.
+                session::suspicious();
+                if self.expired || !self.rows.is_empty() {
+                    if self.rows.is_empty() {
+                        self.status(env, string::SIGN_IN_AGAIN);
+                    }
+                    return;
+                }
+            } else if result.is_ok() {
+                self.expired = false;
+            }
+        }
         match result {
             Ok(rows) => {
                 if let Some(Page::Tab(t)) = &self.page {
@@ -728,7 +771,7 @@ impl Ui {
                     let seed = t.id.clone();
                     p.play_list(env, vec![t], 0);
                     thread::spawn(move || {
-                        let cookie = innertube::load_cookie_header();
+                        let cookie = session::cookie();
                         let visitor = fetch::visitor(cookie.as_deref());
                         let agent = innertube::make_agent();
                         match innertube::fetch_radio(&agent, &seed, visitor.as_deref(), cookie.as_deref()) {
@@ -784,16 +827,16 @@ impl Ui {
             return self.open(env, Page::Tab(*tab), again);
         }
         match view {
+            id::STATUS if self.expired && self.on_library() => self.open_web(env),
             id::STATUS => {
                 if let (true, Some(page)) = (self.retry, self.page.clone()) {
                     self.open(env, page, true);
-                } else if matches!(self.page, Some(Page::Tab(t)) if t != Tab::Home && t != Tab::Offline)
-                    && innertube::load_cookie_header().is_none()
+                } else if self.on_library() && innertube::load_cookie_header().is_none()
                 {
                     self.open_web(env);
                 }
             }
-            id::ACCOUNT if innertube::load_cookie_header().is_none() => self.open_web(env),
+            id::ACCOUNT if self.expired || innertube::load_cookie_header().is_none() => self.open_web(env),
             id::ACCOUNT if self.profiles.is_empty() => {
                 toast(env, &text(env, string::LOADING));
                 load_profiles();
@@ -871,7 +914,18 @@ impl Ui {
 
     fn profiles_arrived(&mut self, env: Env, result: Result<Vec<AccountProfile>, String>) {
         match result {
-            Ok(list) => self.profiles = list,
+            Ok(list) => {
+                self.profiles = list;
+                let same = |p: &SelectedProfile| {
+                    self.profiles.iter().any(|n| n.page_id == p.page_id && n.authuser == p.authuser)
+                };
+                if let Some(p) = self.previous.take().filter(same) {
+                    if auth::save_selected_profile(&p).is_ok() {
+                        toast(env, p.name.as_deref().unwrap_or_default());
+                        return self.identity_changed(env);
+                    }
+                }
+            }
             Err(e) => {
                 // Still offer to sign out.
                 crate::jni::log(&format!("profiles: {e}"));
@@ -931,6 +985,7 @@ impl Ui {
             let _ = auth::delete_cookie();
             fetch::forget_visitor();
             self.profiles.clear();
+            self.expired = false;
             toast(env, &text(env, string::SIGNED_OUT));
             return self.identity_changed(env);
         }
@@ -1311,28 +1366,18 @@ impl Ui {
             "android/webkit/CookieManager.getCookie(Ljava/lang/String;)Ljava/lang/String;",
             env.str(innertube::ORIGIN_YTM)
         );
+        let previous = auth::load_selected_profile(); // Saving a new session forgets it.
         if auth::save_cookie(&env.string(c.obj())).is_err() {
             return; // Not signed in yet.
         }
+        self.previous = self.expired.then_some(previous).filter(|p| p.page_id.is_some());
+        self.expired = false;
         self.close_web(env);
         fetch::forget_visitor();
+        session::check(true); // First, so the requests below use the renewed cookie.
         self.identity_changed(env);
         // Shows the picker, because the music may live on another profile of this account.
         load_profiles();
-        thread::spawn(|| {
-            let cookie = innertube::load_cookie_header();
-            let visitor = fetch::visitor(cookie.as_deref());
-            let web = CLIENTS[3];
-            let (status, _) = auth::check_auth_status(
-                &innertube::make_agent(),
-                cookie.as_deref(),
-                visitor.as_deref(),
-                web.user_agent,
-                web.client_id,
-                web.version,
-            );
-            post(Ev::Auth(status));
-        });
     }
 }
 
@@ -1342,7 +1387,7 @@ fn cookies(env: Env) -> Obj {
 
 fn load_profiles() {
     thread::spawn(|| {
-        let result = match innertube::load_cookie_header() {
+        let result = match session::cookie() {
             Some(cookie) => {
                 let visitor = fetch::visitor(Some(&cookie));
                 let web = CLIENTS[3];
@@ -1363,7 +1408,7 @@ fn load_profiles() {
 
 fn load_lyrics(track: Track) {
     thread::spawn(move || {
-        let cookie = innertube::load_cookie_header();
+        let cookie = session::cookie();
         let visitor = fetch::visitor(cookie.as_deref());
         let data =
             innertube::fetch_lyrics_data(&innertube::make_agent(), &track, visitor.as_deref(), cookie.as_deref());
