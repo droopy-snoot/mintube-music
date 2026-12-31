@@ -72,6 +72,8 @@ pub fn t_for(lang: Lang, key: &'static str) -> &'static str {
         "No lyrics available" => "Sem letra para esta música",
         "Signed in" => "Você entrou",
         "Signed out" => "Você saiu",
+        "Click ⚷ (or press K) to sign in" => "Clique em ⚷ (ou K) para entrar",
+        "Could not change the like" => "Não foi possível mudar a curtida",
         "Session expired · click ⚷ to sign in" => "Sessão expirada · clique em ⚷",
         // Right panel header
         "Lyrics · SYNC" => "Letra · SYNC",
@@ -98,6 +100,7 @@ pub fn t_for(lang: Lang, key: &'static str) -> &'static str {
         "Scroll lyrics" => "Rolar letra",
         "Refresh view" => "Atualizar",
         "Sign in / Account" => "Entrar / Conta",
+        "Like / Unlike" => "Curtir / Descurtir",
         "Quit" => "Sair",
         "  Press any key to close" => "  Pressione qualquer tecla para fechar",
         // Login modal

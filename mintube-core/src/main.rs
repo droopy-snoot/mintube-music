@@ -6,6 +6,7 @@ mod http;
 mod i18n;
 mod img;
 mod innertube;
+mod likes;
 mod sixel;
 mod tui;
 

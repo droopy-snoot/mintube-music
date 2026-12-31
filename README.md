@@ -148,7 +148,7 @@ Guest search works right away with no account. To unlock **Home, Playlists, Fav,
 | `S` / `/` | Search / Filter | `d` | Save offline (`.m4a`) |
 | `y` / `u` | Toggle panel / Lyrics ↔ Up Next | Click lyric / bar | Exact seek |
 | `[` / `]` / Wheel | Scroll lyrics | Hover + Scroll | Volume slider |
-| `?` / `q` | Help / Quit | | |
+| `?` / `q` | Help / Quit | `F` / Click **`♡`** | Like / unlike the playing song |
 
 ---
 
