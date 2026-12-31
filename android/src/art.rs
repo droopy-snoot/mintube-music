@@ -1,10 +1,11 @@
-//! Artwork: one lazy worker thread, a small in-memory cache and an on-disk one. The newest request
+//! Artwork: a few lazy worker threads, a small in-memory cache and an on-disk one. The newest request
 //! is served first, so covers on screen win over ones already scrolled past.
 
 use std::collections::HashMap;
 use std::fmt::Write;
 use std::fs;
 use std::io::Read;
+use std::path::PathBuf;
 use std::sync::{Arc, Condvar, Mutex, Once};
 use std::thread;
 
@@ -17,11 +18,15 @@ use crate::{innertube, post, Ev};
 /// Bitmap memory to hold on to: a screenful or two of rows plus a couple of full-size covers.
 const KEEP_BYTES: i32 = 8 * 1024 * 1024;
 const BACKLOG: usize = 24;
+/// One slow server must not hold up every cover, and a parallel burst lets the radio rest sooner.
+const WORKERS: usize = 3;
+const TIMEOUT_MS: i32 = 5000;
 
 struct Art {
     cache: Vec<(String, Arc<Global>, i32)>, // most recently used last
     failed: HashMap<String, u8>,
     wanted: Vec<String>,
+    loading: Vec<String>,
 }
 
 static ART: Mutex<Option<Art>> = Mutex::new(None);
@@ -46,7 +51,7 @@ pub fn get(url: &str) -> Option<Arc<Global>> {
         return None;
     }
     let mut guard = lock(&ART);
-    let art = guard.get_or_insert_with(|| Art { cache: vec![], failed: HashMap::new(), wanted: vec![] });
+    let art = guard.get_or_insert_with(|| Art { cache: vec![], failed: HashMap::new(), wanted: vec![], loading: vec![] });
     if let Some(i) = art.cache.iter().position(|c| c.0 == url) {
         let hit = art.cache.remove(i);
         let bitmap = hit.1.clone();
@@ -56,13 +61,18 @@ pub fn get(url: &str) -> Option<Arc<Global>> {
     if art.failed.get(url).is_some_and(|n| *n >= 2) {
         return None;
     }
+    if art.loading.iter().any(|u| u == url) {
+        return None;
+    }
     art.wanted.retain(|u| u != url);
     art.wanted.push(url.to_owned());
     if art.wanted.len() > BACKLOG {
         art.wanted.remove(0);
     }
     WORKER.call_once(|| {
-        thread::spawn(worker);
+        for _ in 0..WORKERS {
+            thread::spawn(worker);
+        }
     });
     WAKE.notify_one();
     None
@@ -82,8 +92,11 @@ fn worker() {
         let url = {
             let mut guard = lock(&ART);
             loop {
-                if let Some(u) = guard.as_mut().and_then(|a| a.wanted.pop()) {
-                    break u;
+                if let Some(a) = guard.as_mut() {
+                    if let Some(u) = a.wanted.pop() {
+                        a.loading.push(u.clone());
+                        break u;
+                    }
                 }
                 guard = WAKE.wait(guard).unwrap_or_else(|e| e.into_inner());
             }
@@ -98,6 +111,10 @@ fn worker() {
                 data.len() as i32
             )
             .obj();
+            if bmp.is_null() {
+                // Cut short by a crash or power loss; the retry downloads it again.
+                let _ = fs::remove_file(path(&url));
+            }
             (!bmp.is_null()).then(|| {
                 let size = call!(env, bmp, "android/graphics/Bitmap.getAllocationByteCount()I").int();
                 (Arc::new(env.global(bmp)), size)
@@ -105,6 +122,7 @@ fn worker() {
         });
         let mut guard = lock(&ART);
         let Some(art) = guard.as_mut() else { continue };
+        art.loading.retain(|u| *u != url);
         match bitmap {
             Some((b, size)) => {
                 art.cache.push((url.clone(), b, size));
@@ -115,28 +133,38 @@ fn worker() {
                 drop(guard);
                 post(Ev::Art(url));
             }
-            None => *art.failed.entry(url).or_default() += 1,
+            None => {
+                let tries = art.failed.entry(url.clone()).or_default();
+                *tries += 1;
+                if *tries < 2 {
+                    // Once more, after everything else that is waiting.
+                    art.wanted.insert(0, url);
+                }
+            }
         }
     }
 }
 
-fn load(url: &str) -> Option<Vec<u8>> {
+fn path(url: &str) -> PathBuf {
     let mut name = String::with_capacity(40);
     for b in Sha1::digest(url) {
         let _ = write!(name, "{b:02x}");
     }
-    let dir = cache_dir("art");
-    let path = dir.join(name);
+    cache_dir("art").join(name)
+}
+
+fn load(url: &str) -> Option<Vec<u8>> {
+    let path = path(url);
     if let Ok(data) = fs::read(&path) {
         return Some(data);
     }
-    let resp = innertube::make_agent().get(url).call().ok()?;
+    let resp = innertube::make_agent().get(url).timeout(TIMEOUT_MS).call().ok()?;
     if resp.status() != 200 {
         return None;
     }
     let mut data = Vec::new();
     resp.into_reader().take(2 * 1024 * 1024).read_to_end(&mut data).ok()?;
-    let _ = fs::create_dir_all(&dir);
+    let _ = fs::create_dir_all(cache_dir("art"));
     let tmp = path.with_extension("tmp");
     let _ = fs::write(&tmp, &data).and_then(|()| fs::rename(&tmp, &path));
     Some(data)
