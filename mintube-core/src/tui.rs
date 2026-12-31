@@ -250,6 +250,7 @@ struct App {
     logo_sixel: Option<(u32, EncodedArt)>,
     last_sixel_key: Option<(String, Rect, u32)>,
     last_art_area: Rect,
+    needs_sixel_clear: bool,
     busy: bool,
     lists: [Vec<ListRow>; 8],
     sub_view: Option<SubView>,
@@ -371,6 +372,7 @@ impl App {
             logo_sixel: None,
             last_sixel_key: None,
             last_art_area: Rect::default(),
+            needs_sixel_clear: false,
             busy: false,
             lists: Default::default(),
             sub_view: None,
@@ -463,8 +465,8 @@ impl App {
     fn open_login_modal(&mut self) {
         self.show_help = false;
         self.show_login = true;
+        self.needs_sixel_clear = !self.kitty_gfx;
         self.last_sixel_key = None;
-        self.last_mini_rows.clear();
         if self.cookie.is_some() {
             self.spawn_fetch_profiles();
         }
@@ -667,6 +669,7 @@ impl App {
         self.source = src;
         self.sub_view = None;
         self.filter_text.clear();
+        self.needs_sixel_clear = !self.kitty_gfx;
         if src == Source::Downloads {
             self.lists[src.index()] = list_local_downloads();
             self.set_status(format!("{} offline", self.lists[src.index()].len()), false);
@@ -755,6 +758,7 @@ impl App {
         self.source = Source::Search;
         self.sub_view = None;
         self.filter_text.clear();
+        self.needs_sixel_clear = !self.kitty_gfx;
         self.busy = true;
         self.set_status("Searching…", false);
         let tx = self.tx.clone();
@@ -1135,10 +1139,12 @@ impl App {
                     if let Some(title) = sub_title {
                         self.sub_view = Some(SubView { title, rows });
                         self.list_state.select((count > 0).then_some(0));
+                        self.needs_sixel_clear = !self.kitty_gfx;
                     } else {
                         self.lists[source.index()] = rows;
                         if self.source == source && self.sub_view.is_none() {
                             self.list_state.select((count > 0).then_some(0));
+                            self.needs_sixel_clear = !self.kitty_gfx;
                         }
                     }
                     self.set_status(format!("{count} items · {ms} ms"), false);
@@ -2746,6 +2752,12 @@ pub fn run() -> io::Result<()> {
             let active_anim = (snap.playing && !snap.paused) || app.busy;
             if needs_draw || active_anim {
                 needs_draw = false;
+                if app.needs_sixel_clear {
+                    app.needs_sixel_clear = false;
+                    let _ = terminal.clear();
+                    app.last_sixel_key = None;
+                    app.last_mini_rows.clear();
+                }
                 let visible = app.visible_rows();
                 let mut drew_right = false;
                 let mut term_area = Rect::default();
@@ -2925,10 +2937,11 @@ pub fn run() -> io::Result<()> {
                         } else {
                             if let Some((old_col, _, _, _)) = app.last_mini_rows.remove(&row_y) {
                                 use std::fmt::Write as _;
+                                let bg_sgr = if is_sel { "37;34;43" } else { "19;17;21" };
                                 if app.kitty_gfx {
                                     let _ = write!(buf_out, "{}", kitty_delete_id(100 + row_y as u32));
                                 }
-                                let _ = write!(buf_out, "\x1b[{row_y};{old_col}H\x1b[48;2;19;17;21m  ");
+                                let _ = write!(buf_out, "\x1b[{row_y};{old_col}H\x1b[48;2;{bg_sgr}m  ");
                             }
                             if (thumb.is_some() || id.len() == 11) && app.mini_requested.insert(id.clone()) {
                                 let _ = app.mini_tx.send((id.clone(), thumb.map(str::to_owned)));
@@ -2956,15 +2969,22 @@ pub fn run() -> io::Result<()> {
                         let _ = out.flush();
                     }
                 } else if !app.last_mini_rows.is_empty() {
+                    let out = terminal.backend_mut();
                     if app.kitty_gfx {
                         let mut del = String::new();
                         for r in app.last_mini_rows.keys().copied() {
                             del.push_str(&kitty_delete_id(100 + r as u32));
                         }
-                        let out = terminal.backend_mut();
                         let _ = write!(out, "{del}");
-                        let _ = out.flush();
+                    } else {
+                        use std::fmt::Write as _;
+                        let mut clr = String::new();
+                        for (&r, &(old_col, _, _, _)) in &app.last_mini_rows {
+                            let _ = write!(clr, "\x1b[{r};{old_col}H\x1b[48;2;19;17;21m  ");
+                        }
+                        let _ = write!(out, "\x1b7{clr}\x1b[0m\x1b8");
                     }
+                    let _ = out.flush();
                     app.last_mini_rows.clear();
                 }
             }
@@ -2977,12 +2997,14 @@ pub fn run() -> io::Result<()> {
                     Event::Key(key) if key.kind == KeyEventKind::Press => {
                         if app.show_help {
                             app.show_help = false;
+                            app.needs_sixel_clear = !app.kitty_gfx;
                             continue;
                         }
                         if app.show_login {
                             match key.code {
                                 KeyCode::Esc | KeyCode::Char('q') | KeyCode::Char('K') => {
                                     app.show_login = false;
+                                    app.needs_sixel_clear = !app.kitty_gfx;
                                     app.last_sixel_key = None;
                                     app.last_mini_rows.clear();
                                 }
@@ -3020,6 +3042,7 @@ pub fn run() -> io::Result<()> {
                                 KeyCode::Esc => {
                                     if app.input_mode == InputMode::Filter {
                                         app.filter_text.clear();
+                                        app.needs_sixel_clear = !app.kitty_gfx;
                                     }
                                     app.input_mode = InputMode::None;
                                 }
@@ -3037,6 +3060,7 @@ pub fn run() -> io::Result<()> {
                                     InputMode::Filter => {
                                         app.filter_text.pop();
                                         app.list_state.select(Some(0));
+                                        app.needs_sixel_clear = !app.kitty_gfx;
                                     }
                                     InputMode::None => {}
                                 },
@@ -3045,6 +3069,7 @@ pub fn run() -> io::Result<()> {
                                     InputMode::Filter => {
                                         app.filter_text.push(c);
                                         app.list_state.select(Some(0));
+                                        app.needs_sixel_clear = !app.kitty_gfx;
                                     }
                                     InputMode::None => {}
                                 },
@@ -3055,7 +3080,10 @@ pub fn run() -> io::Result<()> {
                         match key.code {
                             KeyCode::Char('q') => break,
                             KeyCode::Char('c') if key.modifiers.contains(KeyModifiers::CONTROL) => break,
-                            KeyCode::Char('?') => app.show_help = true,
+                            KeyCode::Char('?') => {
+                                app.show_help = true;
+                                app.needs_sixel_clear = !app.kitty_gfx;
+                            }
                             KeyCode::Char('1') => app.switch_source(Source::Home),
                             KeyCode::Char('2') => app.switch_source(Source::Playlists),
                             KeyCode::Char('3') => app.switch_source(Source::Fav),
@@ -3095,6 +3123,7 @@ pub fn run() -> io::Result<()> {
                             KeyCode::Esc | KeyCode::Backspace | KeyCode::Char('h') => {
                                 if app.sub_view.take().is_some() {
                                     app.list_state.select(Some(0));
+                                    app.needs_sixel_clear = !app.kitty_gfx;
                                 }
                             }
                             KeyCode::Char('j') | KeyCode::Down => app.move_sel(1),
@@ -3119,6 +3148,7 @@ pub fn run() -> io::Result<()> {
                             KeyCode::Char('C') => {
                                 app.queue.clear();
                                 app.queue_idx = None;
+                                app.needs_sixel_clear = !app.kitty_gfx;
                                 app.set_status("Queue cleared", false);
                             }
                             KeyCode::Char('s') => {
@@ -3144,6 +3174,7 @@ pub fn run() -> io::Result<()> {
                     Event::Resize(_, _) => {
                         app.cell_px = query_cell_px();
                         app.logo_sixel = None;
+                        app.needs_sixel_clear = !app.kitty_gfx;
                         app.last_sixel_key = None;
                         app.last_mini_rows.clear();
                     }
@@ -3191,6 +3222,7 @@ pub fn run() -> io::Result<()> {
                                     app.sign_out_in_app();
                                 } else if hit(app.last_login_close) {
                                     app.show_login = false;
+                                    app.needs_sixel_clear = !app.kitty_gfx;
                                     app.last_sixel_key = None;
                                     app.last_mini_rows.clear();
                                 }
