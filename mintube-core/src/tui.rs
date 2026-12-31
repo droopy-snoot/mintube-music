@@ -2659,12 +2659,16 @@ fn draw_main(f: &mut ratatui::Frame, area: Rect, app: &mut App, visible: &[ListR
         format!("  {left_t}"),
         Style::default().fg(FG).add_modifier(Modifier::BOLD),
     )];
-    // "Play all" and "Shuffle all" follow the title of an open collection when they fit.
+    // "Play all" and "Shuffle all" follow the title of an open collection, as icons if the
+    // words do not fit.
     app.last_play_all_area = Rect::default();
     app.last_shuffle_all_area = Rect::default();
     if app.sub_view.is_some() && visible.iter().any(|r| matches!(r, ListRow::Track(_))) {
-        let play = format!("▶ {}", t("Play all"));
-        let shuffle = format!("⇄ {}", t("Shuffle all"));
+        let mut play = format!("▶ {}", t("Play all"));
+        let mut shuffle = format!("⇄ {}", t("Shuffle all"));
+        if gap < play.width() + shuffle.width() + 8 {
+            (play, shuffle) = (" ▶ ".to_owned(), " ⇄ ".to_owned());
+        }
         // Three columns before each control, and two at least before the status.
         let used = play.width() + shuffle.width() + 6;
         if chunks[0].height > 1 && gap >= used + 2 {
