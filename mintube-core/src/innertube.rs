@@ -1298,22 +1298,9 @@ pub fn search_songs(
     Ok(out)
 }
 
-pub fn fetch_browse_rows(
-    agent: &crate::http::Client,
-    browse_id: &str,
-    visitor_data: Option<&str>,
-    cookie: Option<&str>,
-    prefer_collections: bool,
-    limit: usize,
-) -> Result<Vec<ListRow>, String> {
-    fetch_browse_page(agent, BrowsePage::First(browse_id), visitor_data, cookie, prefer_collections, limit)
-        .map(|(rows, _)| rows)
-}
-
 pub enum BrowsePage<'a> {
     First(&'a str),
     /// Token returned with the page before.
-    #[cfg_attr(not(target_os = "android"), allow(dead_code))]
     Next(&'a str),
 }
 
