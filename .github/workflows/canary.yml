@@ -1,0 +1,179 @@
+name: YouTube Canary
+
+on:
+  schedule:
+    - cron: "17 */6 * * *"
+  workflow_dispatch:
+
+permissions:
+  contents: read
+  issues: write
+
+concurrency:
+  group: youtube-canary
+  cancel-in-progress: false
+
+jobs:
+  canary:
+    name: doctor-canary
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          persist-credentials: false
+
+      - name: Install Linux build dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            pkg-config libasound2-dev libdbus-1-dev libcurl4-openssl-dev libgdk-pixbuf-2.0-dev
+
+      - name: Install Rust stable
+        uses: dtolnay/rust-toolchain@e3de266d830a87de7ef0d2a8fd0427848d6e58f1 # stable
+
+      - name: Build mintube-core (release)
+        run: cargo build --release --locked --manifest-path mintube-core/Cargo.toml
+
+      - name: Run mintube-core doctor
+        id: doctor
+        run: |
+          set +e
+          mintube-core/target/release/mintube-core doctor --json --track qe8Q7mjxjig > canary-report.json
+          RC=$?
+          if [ "$RC" -ne 0 ]; then
+            echo "Primary track failed (rc=$RC); retrying fallback track fa5IWHDbftI..."
+            cp canary-report.json canary-report-primary.json
+            mintube-core/target/release/mintube-core doctor --json --track fa5IWHDbftI > canary-report.json
+            RC=$?
+          fi
+          set -e
+          if [ ! -s canary-report.json ] || ! jq -e . canary-report.json >/dev/null 2>&1; then
+            echo '{"track_id":"unknown","healthy":false,"version_drifted":false,"search_ok":false,"suggestions_ok":false,"radio_ok":false,"clients":[],"error":"doctor produced invalid or empty JSON"}' > canary-report.json
+          fi
+          echo "exit_code=$RC" >> "$GITHUB_OUTPUT"
+          cat canary-report.json
+
+          {
+            echo "### YouTube Canary Report"
+            echo ""
+            jq -r '
+              "- **Healthy:** `\(.healthy)`\n" +
+              "- **Track:** `\(.track_id)`\n" +
+              "- **Visitor data:** `\(.live_visitor_data // false)`\n" +
+              "- **WEB_REMIX version:** pinned `\(.pinned_web_remix_version // "unknown")` vs live `\(.live_web_remix_version // "none")` (drifted: `\(.version_drifted // false)`)\n" +
+              "- **Search / Suggestions / Radio:** `\(.search_ok)` / `\(.suggestions_ok)` / `\(.radio_ok)`\n\n" +
+              "| Client | Version | Status | API ms | itag | HLS | Last seg | >1.5 MiB | Full OK |\n" +
+              "| --- | --- | --- | ---: | ---: | :---: | ---: | ---: | :---: |\n" +
+              ((.clients // []) | map("| `\(.key)` | `\(.version)` | `\(.status)` | \(.api_ms) | \(.itag) | \(.hls_available) | \(.hls_last_seg_http) | \(.direct_over_1_5mb_http) | \(.playable_full) |") | join("\n"))
+            ' canary-report.json
+          } >> "$GITHUB_STEP_SUMMARY"
+
+      - name: Upload canary report artifact
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        if: always()
+        with:
+          name: canary-report
+          path: canary-report*.json
+          retention-days: 14
+
+      - name: Manage youtube-canary issue
+        uses: actions/github-script@f28e40c7f34bde8b3046d885e986cb6290c5673b # v7
+        env:
+          RUN_URL: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
+        with:
+          script: |
+            const fs = require("fs");
+            const report = JSON.parse(fs.readFileSync("canary-report.json", "utf8"));
+            const label = "youtube-canary";
+            const runUrl = process.env.RUN_URL;
+            const { owner, repo } = context.repo;
+
+            // Ensure label exists without failing if it already does.
+            try {
+              await github.rest.issues.createLabel({
+                owner,
+                repo,
+                name: label,
+                color: "D93F0B",
+                description: "Automated YouTube / InnerTube canary alerts",
+              });
+            } catch (err) {
+              if (err.status !== 422) core.warning(`createLabel: ${err.message}`);
+            }
+
+            const existing = await github.rest.issues.listForRepo({
+              owner,
+              repo,
+              state: "open",
+              labels: label,
+              per_page: 5,
+            });
+            const openIssue = existing.data[0] || null;
+
+            const rows = (report.clients || []).map((c) =>
+              `| \`${c.key}\` | \`${c.version}\` | \`${c.status}\` | ${c.api_ms} | ${c.itag} | ${c.hls_available} | ${c.hls_last_seg_http} | ${c.direct_over_1_5mb_http} | ${c.playable_full} |`
+            ).join("\n");
+
+            const summary = [
+              `Canary run: ${runUrl}`,
+              "",
+              `- **Healthy:** \`${report.healthy}\``,
+              `- **Track:** \`${report.track_id}\``,
+              `- **Visitor data:** \`${Boolean(report.live_visitor_data)}\``,
+              `- **WEB_REMIX:** pinned \`${report.pinned_web_remix_version || "unknown"}\` / live \`${report.live_web_remix_version || "none"}\` (drifted: \`${Boolean(report.version_drifted)}\`)`,
+              `- **Search / Suggestions / Radio:** \`${Boolean(report.search_ok)}\` / \`${Boolean(report.suggestions_ok)}\` / \`${Boolean(report.radio_ok)}\``,
+              "",
+              "| Client | Version | Status | API ms | itag | HLS | Last seg | >1.5 MiB | Full OK |",
+              "| --- | --- | --- | ---: | ---: | :---: | ---: | ---: | :---: |",
+              rows || "| _(none)_ | - | - | - | - | - | - | - | - |",
+            ].join("\n");
+
+            if (report.healthy) {
+              if (report.version_drifted) {
+                core.warning(
+                  `WEB_REMIX clientVersion drifted: pinned ${report.pinned_web_remix_version} vs live ${report.live_web_remix_version}`
+                );
+              }
+              if (openIssue) {
+                await github.rest.issues.createComment({
+                  owner,
+                  repo,
+                  issue_number: openIssue.number,
+                  body: `YouTube canary recovered ✅\n\n${summary}`,
+                });
+                await github.rest.issues.update({
+                  owner,
+                  repo,
+                  issue_number: openIssue.number,
+                  state: "closed",
+                });
+              }
+              return;
+            }
+
+            const title = "YouTube canary: stream/search probe failed";
+            const body = `Automated check detected an InnerTube failure. Update \`clients.json\` (or investigate code changes) if this persists.\n\n${summary}`;
+            if (openIssue) {
+              await github.rest.issues.update({
+                owner,
+                repo,
+                issue_number: openIssue.number,
+                body,
+              });
+              await github.rest.issues.createComment({
+                owner,
+                repo,
+                issue_number: openIssue.number,
+                body: `Still failing at ${new Date().toISOString()}.\n\nRun: ${runUrl}`,
+              });
+            } else {
+              await github.rest.issues.create({
+                owner,
+                repo,
+                title,
+                labels: [label],
+                body,
+              });
+            }
+            core.setFailed("YouTube canary probe reported unhealthy.");
