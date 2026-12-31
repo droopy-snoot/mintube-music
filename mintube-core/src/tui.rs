@@ -252,6 +252,8 @@ struct App {
     live_query: String,
     recent: Vec<String>,
     recent_path: std::path::PathBuf,
+    /// A recent search was picked from within the search box, so Enter runs it.
+    recent_picked: bool,
     search_seq: u64,
     search_suggested: u64,
     search_complete: bool,
@@ -404,6 +406,7 @@ impl App {
             search_query: String::new(),
             recent: crate::recent::list(&recent_path),
             recent_path,
+            recent_picked: false,
             live_query: String::new(),
             search_seq: 0,
             search_suggested: 0,
@@ -2863,7 +2866,8 @@ fn draw_main(f: &mut ratatui::Frame, area: Rect, app: &mut App, visible: &[ListR
             .iter()
             .enumerate()
             .map(|(i, search)| {
-                let is_sel = app.list_state.selected() == Some(i);
+                let is_sel = app.list_state.selected() == Some(i)
+                    && (app.recent_picked || app.input_mode == InputMode::None);
                 let bg = if is_sel { SEL_BG } else { BG };
                 ListItem::new(Line::from(vec![
                     Span::styled(if is_sel { "▎" } else { " " }, Style::default().fg(MINT_2).bg(bg)),
@@ -3830,7 +3834,7 @@ pub fn run() -> io::Result<()> {
                                         if app.recent_shown().is_empty() {
                                             app.spawn_search();
                                             app.remember_search();
-                                        } else {
+                                        } else if app.recent_picked {
                                             app.activate_selected();
                                         }
                                     }
@@ -3838,11 +3842,17 @@ pub fn run() -> io::Result<()> {
                                 KeyCode::Down | KeyCode::Up
                                     if app.input_mode == InputMode::Search && !app.recent_shown().is_empty() =>
                                 {
-                                    app.move_sel(if key.code == KeyCode::Down { 1 } else { -1 });
+                                    if app.recent_picked {
+                                        app.move_sel(if key.code == KeyCode::Down { 1 } else { -1 });
+                                    } else {
+                                        app.recent_picked = true;
+                                        app.list_state.select(Some(0));
+                                    }
                                 }
                                 KeyCode::Backspace => match app.input_mode {
                                     InputMode::Search => {
                                         app.search_query.pop();
+                                        app.recent_picked = false;
                                         app.typed_search();
                                     }
                                     InputMode::Filter => {
@@ -3855,6 +3865,7 @@ pub fn run() -> io::Result<()> {
                                 KeyCode::Char(c) => match app.input_mode {
                                     InputMode::Search => {
                                         app.search_query.push(c);
+                                        app.recent_picked = false;
                                         app.typed_search();
                                     }
                                     InputMode::Filter => {
@@ -3891,7 +3902,10 @@ pub fn run() -> io::Result<()> {
                                 let i = (app.source.index() + SOURCES.len() - 1) % SOURCES.len();
                                 app.switch_source(SOURCES[i]);
                             }
-                            KeyCode::Char('S') => app.input_mode = InputMode::Search,
+                            KeyCode::Char('S') => {
+                                app.input_mode = InputMode::Search;
+                                app.recent_picked = false;
+                            }
                             KeyCode::Char('/') => app.input_mode = InputMode::Filter,
                             KeyCode::Char('y') => app.show_right = !app.show_right,
                             KeyCode::Char('u') => {
