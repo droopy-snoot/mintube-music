@@ -60,6 +60,7 @@ pub fn t_for(lang: Lang, key: &'static str) -> &'static str {
         "Searching…" => "Buscando…",
         "Could not load more" => "Não deu para carregar mais",
         "Resolving…" => "Preparando…",
+        "Healing stream…" => "Recuperando áudio…",
         "Press S to search" => "Pressione S para buscar",
         "Playing offline" => "Tocando offline",
         "Cached · disk" => "Cache · disco",

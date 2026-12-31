@@ -1,0 +1,75 @@
+{
+  "schema": 1,
+  "profiles": [
+    {
+      "key": "visionos",
+      "name": "VISIONOS",
+      "client_id": "101",
+      "version": "1.02",
+      "user_agent": "Mozilla/5.0 (Macintosh; Intel Mac OS X 15_7_3) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/26.0 Safari/605.1.15",
+      "device_make": "Apple",
+      "device_model": "RealityDevice17,1",
+      "os_name": "visionOS",
+      "os_version": "26.5.23O471",
+      "use_ytm_host": false,
+      "send_auth": false,
+      "prefer_segmented": true
+    },
+    {
+      "key": "ios",
+      "name": "IOS",
+      "client_id": "5",
+      "version": "20.10.4",
+      "user_agent": "com.google.ios.youtube/20.10.4 (iPhone16,2; U; CPU iOS 18_3_2 like Mac OS X;)",
+      "device_make": "Apple",
+      "device_model": "iPhone16,2",
+      "os_name": "iPhone",
+      "os_version": "18.3.2.22D82",
+      "use_ytm_host": false,
+      "send_auth": false,
+      "prefer_segmented": true
+    },
+    {
+      "key": "android_vr",
+      "name": "ANDROID_VR",
+      "client_id": "28",
+      "version": "1.60.19",
+      "user_agent": "com.google.android.apps.youtube.vr.oculus/1.60.19 (Linux; U; Android 12L; eureka-user Build/SQ3A.220605.009.A1) gzip",
+      "device_make": "Oculus",
+      "device_model": "Quest 3",
+      "os_name": "Android",
+      "os_version": "12L",
+      "use_ytm_host": false,
+      "send_auth": false,
+      "prefer_segmented": true
+    },
+    {
+      "key": "tv_embedded",
+      "name": "TVHTML5_SIMPLY_EMBEDDED_PLAYER",
+      "client_id": "85",
+      "version": "2.0",
+      "user_agent": "Mozilla/5.0 (SMART-TV; Linux; Tizen 5.0) AppleWebKit/538.1 (KHTML, like Gecko) Version/5.0 NativeTV Check",
+      "device_make": "",
+      "device_model": "",
+      "os_name": "",
+      "os_version": "",
+      "use_ytm_host": false,
+      "send_auth": false,
+      "prefer_segmented": true
+    },
+    {
+      "key": "web_remix",
+      "name": "WEB_REMIX",
+      "client_id": "67",
+      "version": "1.20261213.16.00",
+      "user_agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/149.0.0.0 Safari/537.36",
+      "device_make": "",
+      "device_model": "",
+      "os_name": "",
+      "os_version": "",
+      "use_ytm_host": true,
+      "send_auth": true,
+      "prefer_segmented": true
+    }
+  ]
+}
