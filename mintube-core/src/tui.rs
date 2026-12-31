@@ -35,9 +35,9 @@ use crate::img::decode_to_square_rgba;
 use crate::innertube::{
     cached_audio_for, download_track, ensure_visitor_data, fetch_browse_rows, fetch_cover_bytes,
     fetch_lyrics_data, fetch_mini_cover_bytes, fetch_radio, list_local_downloads, load_cache,
-    load_cookie_header, load_volume_pct, local_download_for, make_agent, resolve_track,
-    save_volume_pct, search_songs, search_suggestions, tidy_audio_cache, CachedUrl, ListRow,
-    LyricLine, LyricsData, ResolverCache, Track, CLIENTS,
+    load_cookie_header, load_volume_pct, local_download_for, make_agent, prefetch_hls_to_cache,
+    resolve_track, save_volume_pct, search_songs, search_suggestions, tidy_audio_cache, CachedUrl,
+    ListRow, LyricLine, LyricsData, ResolverCache, Track, CLIENTS,
 };
 use crate::sixel::{
     compute_art_geometry, compute_mini_side_px, encode_kitty, encode_sixel, encode_sixel_mini,
@@ -288,6 +288,7 @@ struct App {
     auth_status: AuthStatus,
     last_auth_refresh: Instant,
     prefetched_for: Option<String>,
+    prefetch_cancel: Option<Arc<std::sync::atomic::AtomicBool>>,
     tick: usize,
     last_list_area: Rect,
     last_lyrics_area: Rect,
@@ -431,6 +432,7 @@ impl App {
             cookie,
             last_auth_refresh: Instant::now(),
             prefetched_for: None,
+            prefetch_cancel: None,
             tick: 0,
             last_list_area: Rect::default(),
             last_lyrics_area: Rect::default(),
@@ -1048,25 +1050,49 @@ impl App {
         }
         self.spawn_cover(track.clone());
         self.spawn_lyrics(track);
+        self.prefetch_next_in_queue();
+    }
 
-        if let Some(next_idx) = self.next_queue_index(1) {
-            if let Some(next) = self.queue.get(next_idx).cloned() {
-                if next.local_path.is_none() && self.prefetched_for.as_deref() != Some(&next.id) {
-                    self.prefetched_for = Some(next.id.clone());
-                    self.spawn_resolve(next, false);
-                }
-            }
+    fn cancel_audio_prefetch(&mut self) {
+        if let Some(flag) = self.prefetch_cancel.take() {
+            flag.store(true, std::sync::atomic::Ordering::Relaxed);
         }
     }
 
+    fn spawn_audio_prefetch(&mut self, track_id: String, entry: CachedUrl) {
+        if entry.hls_url.is_none()
+            || local_download_for(&track_id).is_some()
+            || cached_audio_for(&track_id).is_some()
+        {
+            return;
+        }
+        self.cancel_audio_prefetch();
+        let cancel = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        self.prefetch_cancel = Some(Arc::clone(&cancel));
+        let agent = Arc::clone(&self.http_client);
+        thread::spawn(move || {
+            let _ = prefetch_hls_to_cache(&agent, &track_id, &entry, &cancel);
+        });
+    }
+
     fn prefetch_next_in_queue(&mut self) {
-        if let Some(next_idx) = self.next_queue_index(1) {
-            if let Some(next) = self.queue.get(next_idx).cloned() {
-                if next.local_path.is_none() && self.prefetched_for.as_deref() != Some(&next.id) {
-                    self.prefetched_for = Some(next.id.clone());
-                    self.spawn_resolve(next, false);
-                }
-            }
+        let Some(next_idx) = self.next_queue_index(1) else {
+            self.cancel_audio_prefetch();
+            self.prefetched_for = None;
+            return;
+        };
+        let Some(next) = self.queue.get(next_idx).cloned() else {
+            return;
+        };
+        if next.local_path.is_some() || local_download_for(&next.id).is_some() {
+            self.cancel_audio_prefetch();
+            self.prefetched_for = Some(next.id);
+            return;
+        }
+        if self.prefetched_for.as_deref() != Some(&next.id) {
+            self.cancel_audio_prefetch();
+            self.prefetched_for = Some(next.id.clone());
+            self.spawn_resolve(next, false);
         }
     }
 
@@ -1387,6 +1413,15 @@ impl App {
                 } => {
                     if self.current.as_ref().map(|t| t.id.as_str()) == Some(track.id.as_str()) {
                         self.handle_track_failure(e);
+                    }
+                }
+                BgEvent::Resolved {
+                    track,
+                    result: Ok((entry, _, _)),
+                    auto_play: false,
+                } => {
+                    if self.prefetched_for.as_deref() == Some(track.id.as_str()) {
+                        self.spawn_audio_prefetch(track.id, entry);
                     }
                 }
                 BgEvent::Resolved { auto_play: false, .. } => {}

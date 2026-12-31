@@ -50,7 +50,7 @@ What the Android app does and the desktop app does not yet, checked against `mai
 - [x] **Song radio.** Playing one song from search or Home fills the queue with similar ones (#10).
 - [x] **Shuffle without repeats** (#11).
 - [x] **Skip songs that fail** (#13).
-- [ ] **Gapless playback.** Desktop only looks up the next song's link; Android downloads the song and hands it to the player before the current one ends. (M)
+- [x] **Gapless playback.** Prefetches the next queued HLS track straight into the 256 MB disk cache before the current track ends.
 - [x] **Replay from disk.** 256 MB LRU audio cache under `<cache_dir>/audio-cache/` (#15).
 - [x] **Remove one song from the queue** with `x` or `Delete` (#14).
 - [ ] **Portuguese interface.** (M)
