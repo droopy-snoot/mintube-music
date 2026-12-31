@@ -36,8 +36,8 @@ use crate::innertube::{
     cached_audio_for, download_track, ensure_visitor_data, fetch_browse_rows, fetch_cover_bytes,
     fetch_lyrics_data, fetch_mini_cover_bytes, fetch_radio, list_local_downloads, load_cache,
     load_cookie_header, load_volume_pct, local_download_for, make_agent, resolve_track,
-    save_volume_pct, search_songs, tidy_audio_cache, CachedUrl, ListRow, LyricLine, LyricsData,
-    ResolverCache, Track, CLIENTS,
+    save_volume_pct, search_songs, search_suggestions, tidy_audio_cache, CachedUrl, ListRow,
+    LyricLine, LyricsData, ResolverCache, Track, CLIENTS,
 };
 use crate::sixel::{
     compute_art_geometry, compute_mini_side_px, encode_kitty, encode_sixel, encode_sixel_mini,
@@ -208,12 +208,24 @@ enum BgEvent {
     },
     ProfilesLoaded(Result<Vec<AccountProfile>, String>),
     RadioLoaded(String, Result<Vec<Track>, String>),
+    SearchFound {
+        seq: u64,
+        quick: bool,
+        result: Result<Vec<ListRow>, String>,
+        ms: u128,
+    },
 }
 
 struct App {
     source: Source,
     input_mode: InputMode,
     search_query: String,
+    live_query: String,
+    search_seq: u64,
+    search_suggested: u64,
+    search_complete: bool,
+    suggest_due: Option<Instant>,
+    settle_due: Option<Instant>,
     filter_text: String,
     show_help: bool,
     show_login: bool,
@@ -340,6 +352,12 @@ impl App {
                 InputMode::Search
             },
             search_query: String::new(),
+            live_query: String::new(),
+            search_seq: 0,
+            search_suggested: 0,
+            search_complete: false,
+            suggest_due: None,
+            settle_due: None,
             filter_text: String::new(),
             show_help: false,
             show_login: false,
@@ -756,30 +774,100 @@ impl App {
         });
     }
 
-    fn spawn_search(&mut self) {
-        let q = self.search_query.trim().to_owned();
-        if q.is_empty() {
+    fn typed_search(&mut self) {
+        let q = self
+            .search_query
+            .split_whitespace()
+            .collect::<Vec<_>>()
+            .join(" ");
+        if q.chars().count() < 2 {
+            self.leave_search();
+            if q.is_empty() && self.source == Source::Search && self.sub_view.is_none() {
+                self.lists[Source::Search.index()].clear();
+                self.list_state.select(Some(0));
+            }
             return;
         }
+        if q != self.live_query {
+            self.start_search(q);
+            let now = Instant::now();
+            self.suggest_due = Some(now + SUGGEST_DELAY);
+            self.settle_due = Some(now + SETTLE_DELAY);
+        }
+    }
+
+    fn leave_search(&mut self) {
+        self.suggest_due = None;
+        self.settle_due = None;
+        self.live_query.clear();
+        self.search_seq += 1;
+        self.search_suggested = self.search_seq;
+        self.search_complete = false;
+        self.busy = false;
+    }
+
+    fn start_search(&mut self, q: String) {
+        self.search_seq += 1;
+        self.search_complete = false;
+        self.live_query = q;
+        let refining = self.source == Source::Search && self.sub_view.is_none();
         self.source = Source::Search;
         self.sub_view = None;
         self.filter_text.clear();
-        self.busy = true;
-        self.set_status("Searching…", false);
+        if !refining {
+            self.lists[Source::Search.index()].clear();
+            self.list_state.select(Some(0));
+        }
+        if self.lists[Source::Search.index()].is_empty() {
+            self.busy = true;
+            self.set_status("Searching…", false);
+        }
+    }
+
+    fn fetch_search(&mut self, quick: bool) {
+        if self.live_query.is_empty() {
+            return;
+        }
+        if !quick {
+            self.suggest_due = None;
+            self.settle_due = None;
+        }
+        let q = self.live_query.clone();
+        let seq = self.search_seq;
         let tx = self.tx.clone();
         let vd = self.visitor_data.clone();
         let cookie = self.cookie.clone();
         let agent = Arc::clone(&self.http_client);
         thread::spawn(move || {
             let t0 = Instant::now();
-            let result = search_songs(&agent, &q, vd.as_deref(), cookie.as_deref(), 40);
-            let _ = tx.send(BgEvent::Loaded {
-                source: Source::Search,
-                sub_title: None,
+            let result = if quick {
+                search_suggestions(&agent, &q, vd.as_deref(), cookie.as_deref())
+            } else {
+                search_songs(&agent, &q, vd.as_deref(), cookie.as_deref(), 40)
+            };
+            let _ = tx.send(BgEvent::SearchFound {
+                seq,
+                quick,
                 result,
                 ms: t0.elapsed().as_millis(),
             });
         });
+    }
+
+    fn next_search_wait_ms(&self) -> Option<u64> {
+        let now = Instant::now();
+        [self.suggest_due, self.settle_due]
+            .into_iter()
+            .flatten()
+            .map(|due| due.saturating_duration_since(now).as_millis() as u64)
+            .min()
+    }
+
+    fn spawn_search(&mut self) {
+        self.typed_search();
+        if !self.search_complete && !self.live_query.is_empty() {
+            self.fetch_search(false);
+        }
     }
 
     fn spawn_resolve(&self, track: Track, auto_play: bool) {
@@ -1484,7 +1572,54 @@ impl App {
                     }
                 }
                 BgEvent::RadioLoaded(_, Err(_)) => {}
+                BgEvent::SearchFound {
+                    seq,
+                    quick,
+                    result,
+                    ms,
+                } => {
+                    let mut reset_sel = false;
+                    let mut new_status: Option<(String, bool)> = None;
+                    let mut clear_busy = false;
+                    let changed = apply_search_found(
+                        &mut self.lists[Source::Search.index()],
+                        self.search_seq,
+                        &mut self.search_suggested,
+                        &mut self.search_complete,
+                        self.live_query.is_empty(),
+                        self.sub_view.is_some(),
+                        seq,
+                        quick,
+                        result,
+                        ms,
+                        &mut reset_sel,
+                        &mut new_status,
+                        &mut clear_busy,
+                    );
+                    if clear_busy {
+                        self.busy = false;
+                    }
+                    if let Some((msg, is_err)) = new_status {
+                        self.set_status(msg, is_err);
+                    }
+                    if changed && reset_sel && self.source == Source::Search && self.sub_view.is_none() {
+                        self.list_state
+                            .select((!self.lists[Source::Search.index()].is_empty()).then_some(0));
+                    }
+                }
             }
+        }
+
+        let now = Instant::now();
+        if self.suggest_due.is_some_and(|due| now >= due) {
+            self.suggest_due = None;
+            self.fetch_search(true);
+            dirty = true;
+        }
+        if self.settle_due.is_some_and(|due| now >= due) {
+            self.settle_due = None;
+            self.fetch_search(false);
+            dirty = true;
         }
 
         // Keep YouTube Music / Premium cookies fresh in the background (~12 min interval, zero WebView).
@@ -3088,7 +3223,10 @@ pub fn run() -> io::Result<()> {
                 }
             }
 
-            let poll_ms = if active_anim { 65 } else { 250 };
+            let mut poll_ms = if active_anim { 65 } else { 250 };
+            if let Some(wait) = app.next_search_wait_ms() {
+                poll_ms = poll_ms.min(wait.max(10));
+            }
             if event::poll(Duration::from_millis(poll_ms))? {
                 needs_draw = true;
                 let visible = app.visible_rows();
@@ -3152,6 +3290,7 @@ pub fn run() -> io::Result<()> {
                                 KeyCode::Backspace => match app.input_mode {
                                     InputMode::Search => {
                                         app.search_query.pop();
+                                        app.typed_search();
                                     }
                                     InputMode::Filter => {
                                         app.filter_text.pop();
@@ -3160,7 +3299,10 @@ pub fn run() -> io::Result<()> {
                                     InputMode::None => {}
                                 },
                                 KeyCode::Char(c) => match app.input_mode {
-                                    InputMode::Search => app.search_query.push(c),
+                                    InputMode::Search => {
+                                        app.search_query.push(c);
+                                        app.typed_search();
+                                    }
                                     InputMode::Filter => {
                                         app.filter_text.push(c);
                                         app.list_state.select(Some(0));
@@ -3546,6 +3688,136 @@ mod tests {
             orig.as_ref().unwrap().iter().map(|t| t.id.as_str()).collect::<Vec<_>>(),
             vec!["c", "b"]
         );
+    }
+
+    #[test]
+    fn live_search_drops_stale_answers_and_appends_below_suggestions() {
+        let mk_track = |id: &str| {
+            ListRow::Track(Track {
+                id: id.to_owned(),
+                title: id.to_owned(),
+                artist: "A".to_owned(),
+                duration: "3:00".to_owned(),
+                thumb_url: None,
+                local_path: None,
+            })
+        };
+        let mut rows = Vec::new();
+        let mut suggested = 0;
+        let mut complete = false;
+        let mut reset_sel = false;
+        let mut status = None;
+        let mut clear_busy = false;
+
+        // Suggestions for seq 2 arrive and populate rows.
+        assert!(apply_search_found(
+            &mut rows, 2, &mut suggested, &mut complete, false, false, 2, true,
+            Ok(vec![mk_track("s1"), mk_track("s2")]), 90, &mut reset_sel, &mut status, &mut clear_busy
+        ));
+        assert!(reset_sel);
+        assert_eq!(suggested, 2);
+
+        // Older suggestion seq 1 is ignored.
+        assert!(!apply_search_found(
+            &mut rows, 2, &mut suggested, &mut complete, false, false, 1, true,
+            Ok(vec![mk_track("old")]), 120, &mut reset_sel, &mut status, &mut clear_busy
+        ));
+        assert_eq!(rows.len(), 2);
+
+        // Full search seq 2 appends new songs BELOW s1/s2 without moving existing rows.
+        assert!(apply_search_found(
+            &mut rows, 2, &mut suggested, &mut complete, false, false, 2, false,
+            Ok(vec![mk_track("s2"), mk_track("f1")]), 300, &mut reset_sel, &mut status, &mut clear_busy
+        ));
+        assert!(complete);
+        assert!(!reset_sel);
+        assert!(clear_busy);
+        let ids: Vec<&str> = rows
+            .iter()
+            .filter_map(|r| match r {
+                ListRow::Track(t) => Some(t.id.as_str()),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(ids, vec!["s1", "s2", "f1"]);
+
+        // Late suggestion arriving after complete results is ignored.
+        assert!(!apply_search_found(
+            &mut rows, 2, &mut suggested, &mut complete, false, false, 2, true,
+            Ok(vec![mk_track("late")]), 400, &mut reset_sel, &mut status, &mut clear_busy
+        ));
+        assert_eq!(rows.len(), 3);
+    }
+}
+
+const SUGGEST_DELAY: Duration = Duration::from_millis(120);
+const SETTLE_DELAY: Duration = Duration::from_millis(700);
+
+#[allow(clippy::too_many_arguments)]
+fn apply_search_found(
+    rows: &mut Vec<ListRow>,
+    cur_seq: u64,
+    suggested: &mut u64,
+    complete: &mut bool,
+    query_empty: bool,
+    in_sub_view: bool,
+    seq: u64,
+    quick: bool,
+    result: Result<Vec<ListRow>, String>,
+    ms: u128,
+    reset_sel: &mut bool,
+    new_status: &mut Option<(String, bool)>,
+    clear_busy: &mut bool,
+) -> bool {
+    *reset_sel = false;
+    *new_status = None;
+    *clear_busy = false;
+    match result {
+        // Suggestions for a slightly older query still beat an outdated list, but never go
+        // backwards and never disturb complete results.
+        Ok(next_rows) if quick => {
+            if *complete || seq <= *suggested || next_rows.is_empty() || query_empty || in_sub_view {
+                return false;
+            }
+            *suggested = seq;
+            let count = next_rows.len();
+            *rows = next_rows;
+            *reset_sel = true;
+            *clear_busy = true;
+            *new_status = Some((format!("{count} suggestions · {ms} ms"), false));
+            true
+        }
+        Ok(songs) if seq == cur_seq && !in_sub_view => {
+            *complete = true;
+            *clear_busy = true;
+            // Add below the suggestions already shown, so nothing moves under the cursor.
+            let keep = *suggested == seq;
+            if !keep {
+                rows.clear();
+                *reset_sel = true;
+            }
+            for s in songs {
+                let ListRow::Track(t) = &s else {
+                    continue;
+                };
+                if !rows
+                    .iter()
+                    .any(|r| matches!(r, ListRow::Track(x) if x.id == t.id))
+                {
+                    rows.push(s);
+                }
+            }
+            *new_status = Some((format!("{} items · {ms} ms", rows.len()), false));
+            true
+        }
+        Err(e) if seq == cur_seq && !quick && !in_sub_view && *suggested != seq => {
+            rows.clear();
+            *reset_sel = true;
+            *clear_busy = true;
+            *new_status = Some((truncate_w(&e, 40), true));
+            true
+        }
+        _ => false,
     }
 }
 
