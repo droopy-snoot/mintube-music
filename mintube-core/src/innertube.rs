@@ -1431,9 +1431,17 @@ pub fn fetch_liked(
     find_liked(&json, video_id).ok_or_else(|| "no like state".to_owned())
 }
 
+/// YouTube answers in one of two formats: the button itself, or a separate state whose key
+/// contains the video id.
 fn find_liked(v: &Value, video_id: &str) -> Option<bool> {
     match v {
         Value::Object(map) => {
+            if let Some(e) = map.get("likeStatusEntity") {
+                let key = decode_key(e.get("key").and_then(Value::as_str).unwrap_or(""));
+                if key.windows(video_id.len()).any(|w| w == video_id.as_bytes()) {
+                    return e.get("likeStatus").and_then(Value::as_str).map(|s| s == "LIKE");
+                }
+            }
             if let Some(b) = map.get("likeButtonRenderer") {
                 if b.pointer("/target/videoId").and_then(Value::as_str) == Some(video_id) {
                     return b.get("likeStatus").and_then(Value::as_str).map(|s| s == "LIKE");
@@ -1444,6 +1452,28 @@ fn find_liked(v: &Value, video_id: &str) -> Option<bool> {
         Value::Array(items) => items.iter().find_map(|c| find_liked(c, video_id)),
         _ => None,
     }
+}
+
+/// URL-safe base64, up to the padding.
+fn decode_key(key: &str) -> Vec<u8> {
+    let (mut out, mut bits, mut n) = (Vec::new(), 0u32, 0);
+    for c in key.bytes() {
+        let v = match c {
+            b'A'..=b'Z' => c - b'A',
+            b'a'..=b'z' => c - b'a' + 26,
+            b'0'..=b'9' => c - b'0' + 52,
+            b'-' => 62,
+            b'_' => 63,
+            _ => break,
+        };
+        bits = bits << 6 | u32::from(v);
+        n += 6;
+        if n >= 8 {
+            n -= 8;
+            out.push((bits >> n) as u8);
+        }
+    }
+    out
 }
 
 /// Like a song, or take the like back.
@@ -2054,6 +2084,12 @@ mod tests {
         assert_eq!(find_liked(&v, "other"), Some(true));
         assert_eq!(find_liked(&button("this", "DISLIKE"), "this"), Some(false));
         assert_eq!(find_liked(&v, "missing"), None);
+
+        let entity = |s: &str| json!({"mutations": [{"payload": {"likeStatusEntity": {
+            "key": "EgtIUi1RZG1NUVJTSSA-KAE%3D", "likeStatus": s}}}]});
+        assert_eq!(find_liked(&entity("LIKE"), "HR-QdmMQRSI"), Some(true));
+        assert_eq!(find_liked(&entity("INDIFFERENT"), "HR-QdmMQRSI"), Some(false));
+        assert_eq!(find_liked(&entity("LIKE"), "LZQ-heAR8Lc"), None);
     }
 
     #[test]
