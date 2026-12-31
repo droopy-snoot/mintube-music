@@ -2,6 +2,7 @@
 //! changed, and nothing at all runs while the app is off screen.
 
 use std::collections::{HashMap, HashSet};
+use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Mutex;
 use std::thread;
@@ -13,7 +14,7 @@ use crate::jni::{Env, Global, Obj};
 use crate::player::{system_service, Cmd, Player, Repeat, HERO_PX};
 use crate::r::{color, drawable, id, layout, string};
 use crate::session::{self, Health};
-use crate::{art, cancel, context, later, like, post, runnable, text, toast, Ev, Timer};
+use crate::{art, cancel, context, later, like, post, recent, runnable, text, toast, Ev, Timer};
 
 const VISIBLE: i32 = 0;
 const GONE: i32 = 8;
@@ -64,6 +65,8 @@ impl Tab {
 enum Page {
     Tab(Tab),
     Search(String),
+    /// Earlier searches.
+    Recent,
     /// Id and title.
     Collection(String, String),
 }
@@ -82,6 +85,7 @@ mod menu {
     pub const UNSAVE: i32 = 4;
     pub const REMOVE: i32 = 5;
     pub const SIGN_OUT: i32 = 6;
+    pub const FORGET: i32 = 7;
     /// Profiles are numbered from here.
     pub const PROFILE: i32 = 100;
 }
@@ -91,6 +95,8 @@ mod menu {
 enum Cell {
     Row { id: String, title: String, sub: String, time: String, art: String },
     Line { text: String, on: bool },
+    /// An earlier search.
+    Past(String),
 }
 struct Lists {
     cells: [Vec<Cell>; 2],
@@ -116,6 +122,10 @@ fn next_page(token: &str, collections: bool) -> Listed {
     let visitor = fetch::visitor(cookie.as_deref());
     let page = BrowsePage::Next(token);
     innertube::fetch_browse_page(&agent, page, visitor.as_deref(), cookie.as_deref(), collections, PAGE_ROWS)
+}
+
+fn searches() -> PathBuf {
+    PathBuf::from(std::env::var_os("HOME").unwrap_or_default()).join("searches.json")
 }
 
 fn songs(rows: &[ListRow]) -> Vec<Track> {
@@ -163,6 +173,7 @@ pub fn row_view(env: Env, list: i32, pos: usize, old: Obj, parent: Obj) -> Obj {
     }
     let (want, res) = match cell {
         Some(Cell::Line { .. }) => (id::LINE, layout::LINE),
+        Some(Cell::Past(_)) => (id::PAST, layout::PAST),
         _ => (id::ROW_TITLE, layout::ROW),
     };
     let mut view = old;
@@ -199,6 +210,7 @@ pub fn row_view(env: Env, list: i32, pos: usize, old: Obj, parent: Obj) -> Obj {
             set_text(env, view, if text.is_empty() { "♪" } else { text });
             set_color(env, view, if *on { color::ACCENT } else { color::DIM });
         }
+        Some(Cell::Past(text)) => set_text(env, view, text),
         None => {}
     }
     view
@@ -279,6 +291,10 @@ pub struct Ui {
     visible: bool,
     page: Option<Page>,
     rows: Vec<ListRow>,
+    /// What `Page::Recent` lists.
+    past: Vec<String>,
+    /// Search whose menu is open.
+    forget: Option<String>,
     /// Pages under an opened collection, with their rows, next page and scroll position.
     stack: Vec<(Page, Vec<ListRow>, Option<String>, i32)>,
     /// Token of the page after `rows`.
@@ -315,6 +331,8 @@ impl Ui {
             visible: false,
             page: None,
             rows: Vec::new(),
+            past: Vec::new(),
+            forget: None,
             stack: Vec::new(),
             loaded: None,
             next: None,
@@ -398,6 +416,7 @@ impl Ui {
             Ev::Search(q) => {
                 self.hide_keyboard(env);
                 self.typed(env, &q);
+                recent::add(&searches(), &self.query);
                 if !self.complete && matches!(self.page, Some(Page::Search(_))) {
                     self.fetch_search(false);
                 }
@@ -460,13 +479,16 @@ impl Ui {
         let on = env.own("On", 0);
         let buttons = [
             id::ACCOUNT, id::STATUS, id::MINI, id::MINI_PLAY, id::MINI_NEXT, id::NOW_CLOSE, id::NOW_LIKE, id::NOW_SAVE,
-            id::NOW_LYRICS, id::NOW_QUEUE, id::NOW_ART, id::HEAD_SHUFFLE, id::HEAD_PLAY,
+            id::NOW_LYRICS, id::NOW_QUEUE, id::NOW_ART, id::HEAD_SHUFFLE, id::HEAD_PLAY, id::HEAD_CLEAR,
+            id::SEARCH,
             id::SHUFFLE, id::PREV, id::PLAY, id::NEXT, id::REPEAT,
         ];
         for id in buttons.into_iter().chain(TABS.map(|t| t.0)) {
             let v = self.view(env, id);
             call!(env, v, "android/view/View.setOnClickListener(Landroid/view/View$OnClickListener;)V", on);
         }
+        let v = self.view(env, id::SEARCH);
+        call!(env, v, "android/view/View.setOnTouchListener(Landroid/view/View$OnTouchListener;)V", on);
         let adapters = [MAIN, PANEL].map(|i| env.global(env.own("Rows", i)));
         for (list, adapter) in [id::LIST, id::PANEL].into_iter().zip(&adapters) {
             let v = self.view(env, list);
@@ -522,7 +544,9 @@ impl Ui {
             self.leave_search();
             if searching && q.is_empty() {
                 self.stack.clear();
-                self.open(env, Page::Tab(Tab::Home), false);
+                if !self.open_recent(env) {
+                    self.open(env, Page::Tab(Tab::Home), false);
+                }
             }
             return;
         }
@@ -531,6 +555,28 @@ impl Ui {
             later(Timer::Suggest, SUGGEST_MS);
             later(Timer::Settle, SETTLE_MS);
         }
+    }
+
+    /// List earlier searches, if there are any. The page under them comes back with Back, unless
+    /// it was a search.
+    fn open_recent(&mut self, env: Env) -> bool {
+        self.past = recent::list(&searches());
+        if self.past.is_empty() {
+            return false;
+        }
+        self.load += 1;
+        self.retry = false;
+        let rows = std::mem::take(&mut self.rows);
+        let next = self.next.take();
+        if let Some(page) = self.page.take().filter(|p| !matches!(p, Page::Search(_))) {
+            let list = self.view(env, id::LIST);
+            let at = call!(env, list, "android/widget/AdapterView.getFirstVisiblePosition()I").int();
+            self.stack.push((page, rows, next, at));
+        }
+        self.page = Some(Page::Recent);
+        self.render_rows(env);
+        call!(env, self.view(env, id::LIST), "android/widget/ListView.setSelection(I)V", 0);
+        true
     }
 
     /// Forget the query and ignore whatever is still on its way.
@@ -696,6 +742,7 @@ impl Ui {
                 self.rows = fetch::offline_tracks().into_iter().map(ListRow::Track).collect();
                 return self.render_rows(env);
             }
+            Page::Recent => return self.render_rows(env),
             Page::Tab(Tab::Home) | Page::Collection(..) | Page::Search(_) => {}
             Page::Tab(_) if !signed_in => return self.status(env, string::SIGN_IN_HINT),
             Page::Tab(_) => {}
@@ -707,7 +754,7 @@ impl Ui {
             let visitor = fetch::visitor(cookie);
             let visitor = visitor.as_deref();
             let result = match page {
-                Page::Search(_) => return, // Handled by `fetch_search`.
+                Page::Search(_) | Page::Recent => return, // Handled by `fetch_search`.
                 Page::Collection(id, _) => {
                     innertube::fetch_browse_page(&agent, BrowsePage::First(&id), visitor, cookie, false, PAGE_ROWS)
                 }
@@ -823,9 +870,11 @@ impl Ui {
 
     fn render_rows(&mut self, env: Env) {
         MORE.store(self.next.is_some(), Ordering::Relaxed);
-        lock(&LISTS).cells[MAIN as usize] = self
-            .rows
-            .iter()
+        let past = self.page == Some(Page::Recent);
+        lock(&LISTS).cells[MAIN as usize] = if past {
+            self.past.iter().cloned().map(Cell::Past).collect()
+        } else {
+            self.rows.iter()
             .map(|r| match r {
                 ListRow::Track(t) => track_cell(t),
                 ListRow::Collection(c) => Cell::Row {
@@ -836,9 +885,10 @@ impl Ui {
                     art: art::url("", c.thumb_url.as_deref(), ROW_PX),
                 },
             })
-            .collect();
+            .collect()
+        };
         self.notify(env, MAIN);
-        if self.rows.is_empty() {
+        if self.rows.is_empty() && !past {
             self.status(
                 env,
                 match self.page {
@@ -851,12 +901,14 @@ impl Ui {
             show(env, self.view(env, id::STATUS), false);
         }
         let title = match &self.page {
-            Some(Page::Collection(_, title)) => Some(title),
+            Some(Page::Collection(_, title)) => Some(title.clone()),
+            Some(Page::Recent) => Some(text(env, string::RECENT)),
             _ => None,
         };
         show(env, self.view(env, id::HEAD), title.is_some());
         if let Some(title) = title {
-            set_text(env, self.view(env, id::HEAD_TITLE), title);
+            set_text(env, self.view(env, id::HEAD_TITLE), &title);
+            show(env, self.view(env, id::HEAD_CLEAR), past);
             let songs = self.rows.iter().any(|r| matches!(r, ListRow::Track(_)));
             show(env, self.view(env, id::HEAD_SHUFFLE), songs);
             show(env, self.view(env, id::HEAD_PLAY), songs);
@@ -877,6 +929,17 @@ impl Ui {
     }
 
     fn open_row(&mut self, env: Env, pos: usize, p: &mut Player) {
+        if self.page == Some(Page::Recent) {
+            let Some(q) = self.past.get(pos).cloned() else { return };
+            self.hide_keyboard(env);
+            recent::add(&searches(), &q);
+            self.start_search(env, q.clone());
+            set_text(env, self.view(env, id::SEARCH), &q);
+            return self.fetch_search(false);
+        }
+        if let Some(Page::Search(q)) = &self.page {
+            recent::add(&searches(), q); // It found something.
+        }
         match self.rows.get(pos).cloned() {
             Some(ListRow::Collection(c)) => {
                 self.hide_keyboard(env);
@@ -928,13 +991,17 @@ impl Ui {
         } else if let Some((page, rows, next, at)) = self.stack.pop() {
             self.load += 1;
             self.retry = false;
+            if rows.is_empty() {
+                return self.open(env, page, false); // It was still loading.
+            }
             self.page = Some(page);
             self.rows = rows;
             self.next = next;
             self.render_rows(env);
             call!(env, self.view(env, id::LIST), "android/widget/ListView.setSelection(I)V", at);
-        } else if matches!(self.page, Some(Page::Search(_))) {
+        } else if matches!(self.page, Some(Page::Search(_) | Page::Recent)) {
             self.leave_search();
+            self.page = Some(Page::Tab(Tab::Home)); // Before clearing the box, which reports back.
             set_text(env, self.view(env, id::SEARCH), "");
             self.open(env, Page::Tab(Tab::Home), false);
         } else if let Some(act) = &self.act {
@@ -978,6 +1045,15 @@ impl Ui {
             id::MINI_NEXT | id::NEXT => p.command(env, Cmd::Next),
             id::PREV => p.command(env, Cmd::Prev),
             id::SHUFFLE => p.toggle_shuffle(env),
+            id::SEARCH => {
+                if self.query.is_empty() && self.page != Some(Page::Recent) && !self.now_open {
+                    self.open_recent(env);
+                }
+            }
+            id::HEAD_CLEAR => {
+                recent::clear(&searches());
+                self.back(env);
+            }
             id::HEAD_PLAY | id::HEAD_SHUFFLE => {
                 let n = songs(&self.rows).len();
                 if n > 0 {
@@ -1104,6 +1180,10 @@ impl Ui {
     }
 
     fn row_menu(&mut self, env: Env, list: i32, pos: usize, view: Global, p: &Player) {
+        if list == id::LIST && self.page == Some(Page::Recent) {
+            self.forget = self.past.get(pos).cloned();
+            return self.popup(env, view.obj(), &[(menu::FORGET, string::FORGET)]);
+        }
         let track = if list == id::LIST {
             match self.rows.get(pos) {
                 Some(ListRow::Track(t)) => t.clone(),
@@ -1153,6 +1233,15 @@ impl Ui {
             }
             toast(env, &profile.name);
             return self.identity_changed(env);
+        }
+        if item == menu::FORGET {
+            let Some(q) = self.forget.take() else { return };
+            recent::remove(&searches(), &q);
+            self.past.retain(|s| *s != q);
+            if self.page == Some(Page::Recent) {
+                if self.past.is_empty() { self.back(env) } else { self.render_rows(env) }
+            }
+            return;
         }
         let Some((track, pos)) = self.target.take() else { return };
         match item {

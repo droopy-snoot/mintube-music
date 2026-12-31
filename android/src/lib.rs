@@ -17,6 +17,8 @@ mod auth;
 mod classes;
 mod fetch;
 mod http;
+#[path = "../../mintube-core/src/recent.rs"]
+mod recent;
 #[path = "../../mintube-core/src/innertube.rs"]
 #[allow(dead_code)]
 mod innertube;
@@ -289,6 +291,7 @@ fn native(class: &str, method: &str) -> *mut c_void {
         ("Svc", "onDestroy") => svc_destroy as *mut c_void,
         ("On", "run") => on_run as *mut c_void,
         ("On", "onClick") => on_click as *mut c_void,
+        ("On", "onTouch") => on_touch as *mut c_void,
         ("On", "onItemClick") => on_item as *mut c_void,
         ("On", "onItemLongClick") => on_long_item as *mut c_void,
         ("On", "onEditorAction") => on_editor as *mut c_void,
@@ -391,6 +394,13 @@ extern "system" fn on_run(e: Raw, this: Obj) {
 }
 extern "system" fn on_click(e: Raw, _: Obj, view: Obj) {
     emit(Ev::Click(view_id(e, view)));
+}
+/// The first tap on a text box only gives it focus, without a click.
+extern "system" fn on_touch(e: Raw, _: Obj, view: Obj, event: Obj) -> bool {
+    if call!(Env(e), event, "android/view/MotionEvent.getAction()I").int() == 1 {
+        emit(Ev::Click(view_id(e, view))); // finger up
+    }
+    false
 }
 extern "system" fn on_item(e: Raw, _: Obj, list: Obj, _: Obj, pos: i32, _: i64) {
     emit(Ev::Item(view_id(e, list), pos as usize));

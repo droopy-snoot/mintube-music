@@ -59,9 +59,24 @@ pub enum AuthStatus {
         account_name: Option<String>,
         is_premium: bool,
     },
+    /// YouTube refused the session.
     Expired {
         reason: String,
     },
+    /// YouTube gave no answer about the session, for example without network.
+    Unknown {
+        reason: String,
+    },
+}
+
+impl AuthStatus {
+    /// Without an answer, what was known before still stands.
+    pub fn or(self, before: &AuthStatus) -> AuthStatus {
+        match self {
+            AuthStatus::Unknown { .. } => before.clone(),
+            answer => answer,
+        }
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -740,7 +755,7 @@ pub fn check_auth_status(
     let resp = match req.send_json(body) {
         Ok(r) => r,
         Err(e) => {
-            return (AuthStatus::Expired { reason: e }, None);
+            return (AuthStatus::Unknown { reason: e }, None);
         }
     };
     let rotated = persist_set_cookies(cookie_hdr, &resp.set_cookies());
@@ -755,7 +770,7 @@ pub fn check_auth_status(
     }
     if status >= 400 {
         return (
-            AuthStatus::Expired {
+            AuthStatus::Unknown {
                 reason: format!("HTTP {status}"),
             },
             rotated,
@@ -763,7 +778,7 @@ pub fn check_auth_status(
     }
     match resp.into_json::<Value>() {
         Ok(val) => (parse_account_menu_status(&val), rotated),
-        Err(e) => (AuthStatus::Expired { reason: e }, rotated),
+        Err(e) => (AuthStatus::Unknown { reason: e }, rotated),
     }
 }
 
@@ -1096,6 +1111,17 @@ mod tests {
             parse_account_menu_status(&guest_json),
             AuthStatus::Expired { .. }
         ));
+    }
+
+    #[test]
+    fn no_answer_keeps_what_was_known() {
+        let signed_in = AuthStatus::SignedIn { account_name: None, is_premium: true };
+        let expired = AuthStatus::Expired { reason: "HTTP 401".to_owned() };
+        let unknown = AuthStatus::Unknown { reason: "offline".to_owned() };
+        assert_eq!(unknown.clone().or(&signed_in), signed_in);
+        assert_eq!(unknown.or(&expired), expired);
+        assert_eq!(expired.clone().or(&signed_in), expired);
+        assert_eq!(signed_in.clone().or(&expired), signed_in);
     }
 
     #[test]

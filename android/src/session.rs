@@ -99,9 +99,11 @@ fn run() -> Health {
         AuthStatus::SignedIn { account_name, .. } => Health::SignedIn(account_name),
         AuthStatus::Expired { reason } => {
             crate::jni::log(&format!("session: {reason}"));
-            // The engine also reports network trouble as expired.
-            let refused = reason.starts_with("session rejected") || refused(&reason);
-            if refused { Health::Rejected } else { Health::Unknown }
+            Health::Rejected
+        }
+        AuthStatus::Unknown { reason } => {
+            crate::jni::log(&format!("session not checked: {reason}"));
+            Health::Unknown
         }
         AuthStatus::Guest => Health::Unknown,
     }

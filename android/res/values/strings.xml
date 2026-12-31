@@ -47,4 +47,7 @@
     <string name="unlike">Remove like</string>
     <string name="like_failed">Could not change the like</string>
     <string name="play_all">Play all</string>
+    <string name="recent">Recent searches</string>
+    <string name="clear">Clear</string>
+    <string name="forget">Remove</string>
 </resources>
