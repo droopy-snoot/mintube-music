@@ -1,5 +1,5 @@
 {
-    "version": "1.2.0",
+    "version": "1.2.1",
     "description": "Standalone pure-Rust YouTube Music desktop player with borderless dark chrome, Sixel art, and synced lyrics",
     "homepage": "https://github.com/droopy-snoot/mintube-music",
     "license": "MIT",
@@ -9,8 +9,8 @@
     ],
     "architecture": {
         "64bit": {
-            "url": "https://github.com/droopy-snoot/mintube-music/releases/download/v1.2.0/mintube-music-v1.2.0-x86_64-windows.zip",
-            "hash": "6ca77079e062cbc15e265e9bc3411525945418fa05685d3665a2d6139a8e2e30"
+            "url": "https://github.com/droopy-snoot/mintube-music/releases/download/v1.2.1/mintube-music-v1.2.1-x86_64-windows.zip",
+            "hash": "32de3ddcb6f39df201b5e9e0988c1f89bf60f242621012fb931d9cb605e69e22"
         }
     },
     "bin": "mintube-music.exe",
