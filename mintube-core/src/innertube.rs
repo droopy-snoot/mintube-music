@@ -1153,8 +1153,6 @@ fn collect_suggestions(v: &Value, out: &mut Vec<ListRow>) {
 }
 
 /// Songs YouTube Music would play after `video_id` (its automatic "radio" queue), seed first.
-#[cfg(any(target_os = "android", test))]
-#[cfg_attr(test, allow(dead_code))]
 pub fn fetch_radio(
     agent: &crate::http::Client,
     video_id: &str,
@@ -1173,7 +1171,6 @@ pub fn fetch_radio(
     Ok(out)
 }
 
-#[cfg(any(target_os = "android", test))]
 fn collect_radio(v: &Value, out: &mut Vec<Track>) {
     match v {
         Value::Object(map) => {

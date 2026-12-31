@@ -34,7 +34,7 @@ use crate::browser_login::open_incognito_music;
 use crate::img::decode_to_square_rgba;
 use crate::innertube::{
     download_track, ensure_visitor_data, fetch_browse_rows, fetch_cover_bytes,
-    fetch_lyrics_data, fetch_mini_cover_bytes, list_local_downloads, load_cache,
+    fetch_lyrics_data, fetch_mini_cover_bytes, fetch_radio, list_local_downloads, load_cache,
     load_cookie_header, load_volume_pct, local_download_for, make_agent, resolve_track,
     save_volume_pct, search_songs, CachedUrl, ListRow, LyricLine, LyricsData, ResolverCache, Track,
     CLIENTS,
@@ -207,6 +207,7 @@ enum BgEvent {
         status: AuthStatus,
     },
     ProfilesLoaded(Result<Vec<AccountProfile>, String>),
+    RadioLoaded(String, Result<Vec<Track>, String>),
 }
 
 struct App {
@@ -848,6 +849,17 @@ impl App {
         });
     }
 
+    fn spawn_radio(&self, seed: String) {
+        let tx = self.tx.clone();
+        let agent = Arc::clone(&self.http_client);
+        let vd = self.visitor_data.clone();
+        let cookie = self.cookie.clone();
+        thread::spawn(move || {
+            let res = fetch_radio(&agent, &seed, vd.as_deref(), cookie.as_deref());
+            let _ = tx.send(BgEvent::RadioLoaded(seed, res));
+        });
+    }
+
     fn activate_selected(&mut self) {
         let rows = self.visible_rows();
         let Some(idx) = self.list_state.selected() else {
@@ -859,21 +871,32 @@ impl App {
         match row {
             ListRow::Collection(c) => self.open_collection(c.browse_id, c.title),
             ListRow::Track(track) => {
+                // One song from Search or Home starts a radio queue; playlists/albums play in order.
+                let start_radio = self.sub_view.is_none()
+                    && matches!(self.source, Source::Search | Source::Home);
                 if self.source != Source::Queue {
-                    let tracks: Vec<Track> = rows
-                        .into_iter()
-                        .filter_map(|r| match r {
-                            ListRow::Track(t) => Some(t),
-                            ListRow::Collection(_) => None,
-                        })
-                        .collect();
-                    let pos = tracks.iter().position(|t| t.id == track.id).unwrap_or(0);
-                    self.queue = tracks;
-                    self.queue_idx = Some(pos);
+                    if start_radio {
+                        self.queue = vec![track.clone()];
+                        self.queue_idx = Some(0);
+                    } else {
+                        let tracks: Vec<Track> = rows
+                            .into_iter()
+                            .filter_map(|r| match r {
+                                ListRow::Track(t) => Some(t),
+                                ListRow::Collection(_) => None,
+                            })
+                            .collect();
+                        let pos = tracks.iter().position(|t| t.id == track.id).unwrap_or(0);
+                        self.queue = tracks;
+                        self.queue_idx = Some(pos);
+                    }
                 } else {
                     self.queue_idx = self.queue.iter().position(|t| t.id == track.id);
                 }
-                self.start_track(track);
+                self.start_track(track.clone());
+                if start_radio {
+                    self.spawn_radio(track.id);
+                }
             }
         }
     }
@@ -1323,6 +1346,27 @@ impl App {
                         self.login_msg = format!("Could not load profiles: {}", truncate_w(&e, 42));
                     }
                 }
+                BgEvent::RadioLoaded(seed, Ok(tracks)) => {
+                    if self.queue.len() == 1
+                        && self.current.as_ref().map(|t| t.id.as_str()) == Some(seed.as_str())
+                    {
+                        let added = merge_radio_tracks(&mut self.queue, tracks);
+                        if added > 0 {
+                            self.set_status(format!("Radio: +{added} queued"), false);
+                            if let Some(next_idx) = self.next_queue_index(1) {
+                                if let Some(next) = self.queue.get(next_idx).cloned() {
+                                    if next.local_path.is_none()
+                                        && self.prefetched_for.as_deref() != Some(&next.id)
+                                    {
+                                        self.prefetched_for = Some(next.id.clone());
+                                        self.spawn_resolve(next, false);
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+                BgEvent::RadioLoaded(_, Err(_)) => {}
             }
         }
 
@@ -3312,5 +3356,33 @@ mod tests {
         assert_eq!(lyrics_synced_line(&synced, 26_000), Some(1));
         assert_eq!(lyrics_synced_line(&synced, 35_000), Some(3));
     }
+
+    #[test]
+    fn merge_radio_tracks_dedups_and_keeps_seed_first() {
+        let mk = |id: &str| Track {
+            id: id.to_owned(),
+            title: id.to_owned(),
+            artist: "A".to_owned(),
+            duration: "3:00".to_owned(),
+            thumb_url: None,
+            local_path: None,
+        };
+        let mut queue = vec![mk("seed")];
+        let added = merge_radio_tracks(&mut queue, vec![mk("seed"), mk("next1"), mk("next1"), mk("next2")]);
+        assert_eq!(added, 2);
+        let ids: Vec<&str> = queue.iter().map(|t| t.id.as_str()).collect();
+        assert_eq!(ids, vec!["seed", "next1", "next2"]);
+    }
+}
+
+fn merge_radio_tracks(queue: &mut Vec<Track>, radio: Vec<Track>) -> usize {
+    let mut added = 0;
+    for t in radio {
+        if !queue.iter().any(|existing| existing.id == t.id) {
+            queue.push(t);
+            added += 1;
+        }
+    }
+    added
 }
 
