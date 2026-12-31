@@ -236,7 +236,7 @@ fn main() {
                 println!("Refreshed cookie keys via account_menu: {}", changed.join(", "));
             }
             print_auth_status(&status);
-            if matches!(status, auth::AuthStatus::Expired { .. }) {
+            if matches!(status, auth::AuthStatus::Expired { .. } | auth::AuthStatus::Unknown { .. }) {
                 std::process::exit(1);
             }
         }
@@ -443,6 +443,9 @@ fn print_auth_status(status: &auth::AuthStatus) {
         }
         auth::AuthStatus::Expired { reason } => {
             println!("Status: Expired ({reason}) — run: mintube-core login");
+        }
+        auth::AuthStatus::Unknown { reason } => {
+            println!("Status: Unknown, YouTube could not be asked ({reason})");
         }
     }
 }
