@@ -45,4 +45,5 @@
     <string name="like">Curtir</string>
     <string name="unlike">Remover curtida</string>
     <string name="like_failed">Não foi possível mudar a curtida</string>
+    <string name="play_all">Tocar tudo</string>
 </resources>
