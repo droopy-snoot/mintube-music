@@ -258,6 +258,8 @@ struct App {
     queue_idx: Option<usize>,
     shuffle: bool,
     repeat: RepeatMode,
+    consecutive_failures: u32,
+    failed_track_id: Option<String>,
     list_state: ListState,
     current: Option<Track>,
     stream_meta: Option<StreamMeta>,
@@ -380,6 +382,8 @@ impl App {
             queue_idx: None,
             shuffle: false,
             repeat: RepeatMode::Off,
+            consecutive_failures: 0,
+            failed_track_id: None,
             list_state,
             current: None,
             stream_meta: None,
@@ -873,6 +877,8 @@ impl App {
         match row {
             ListRow::Collection(c) => self.open_collection(c.browse_id, c.title),
             ListRow::Track(track) => {
+                self.consecutive_failures = 0;
+                self.failed_track_id = None;
                 // One song from Search or Home starts a radio queue; playlists/albums play in order.
                 let start_radio = self.sub_view.is_none()
                     && matches!(self.source, Source::Search | Source::Home);
@@ -921,6 +927,8 @@ impl App {
         };
         self.bar.set_title(&bar_title);
 
+        self.failed_track_id = None;
+        self.audio.stop();
         let local = track.local_path.clone().or_else(|| local_download_for(&track.id));
         if let Some(p) = local {
             self.busy = false;
@@ -1013,7 +1021,33 @@ impl App {
         }
     }
 
+    fn handle_track_failure(&mut self, err: String) {
+        let cur_id = self.current.as_ref().map(|t| t.id.clone());
+        if cur_id.is_some() && self.failed_track_id == cur_id {
+            return;
+        }
+        self.failed_track_id = cur_id;
+        self.busy = false;
+        self.audio.stop();
+        let has_next = self.next_queue_index(1).is_some();
+        let (count, do_skip) = should_skip_after_failure(self.consecutive_failures, self.repeat, has_next);
+        self.consecutive_failures = count;
+        if do_skip {
+            self.set_status(
+                format!("Skipped ({count}/{MAX_CONSECUTIVE_FAILURES}): {}", truncate_w(&err, 26)),
+                true,
+            );
+            self.skip(1, true);
+        } else {
+            self.set_status(truncate_w(&err, 40), true);
+        }
+    }
+
     fn skip(&mut self, delta: isize, auto_end: bool) {
+        if !auto_end {
+            self.consecutive_failures = 0;
+            self.failed_track_id = None;
+        }
         if auto_end && self.repeat == RepeatMode::One {
             if let Some(t) = self.current.clone() {
                 self.start_track(t);
@@ -1212,12 +1246,13 @@ impl App {
                     }
                 }
                 BgEvent::Resolved {
+                    track,
                     result: Err(e),
                     auto_play: true,
-                    ..
                 } => {
-                    self.busy = false;
-                    self.set_status(truncate_w(&e, 40), true);
+                    if self.current.as_ref().map(|t| t.id.as_str()) == Some(track.id.as_str()) {
+                        self.handle_track_failure(e);
+                    }
                 }
                 BgEvent::Resolved { auto_play: false, .. } => {}
                 BgEvent::Lyrics(id, maybe_data) => {
@@ -1411,6 +1446,9 @@ impl App {
         }
 
         let snap = self.audio.snapshot();
+        if snap.error.is_none() && snap.first_audio_ms.is_some() {
+            self.consecutive_failures = 0;
+        }
         if snap.finished && snap.error.is_none() && self.current.is_some() {
             if self.repeat == RepeatMode::One
                 || self.repeat == RepeatMode::All
@@ -1422,8 +1460,7 @@ impl App {
                 self.skip(1, true);
             }
         } else if let Some(err) = snap.error {
-            self.busy = false;
-            self.set_status(truncate_w(&err, 40), true);
+            self.handle_track_failure(err);
             dirty = true;
         }
         self.sync_media_controls();
@@ -3425,6 +3462,23 @@ mod tests {
         let expected_ref: Vec<&str> = expected.iter().map(String::as_str).collect();
         assert_eq!(ids, expected_ref);
     }
+
+    #[test]
+    fn skip_after_failure_stops_at_three_and_respects_repeat_one() {
+        assert_eq!(should_skip_after_failure(0, RepeatMode::Off, true), (1, true));
+        assert_eq!(should_skip_after_failure(1, RepeatMode::Off, true), (2, true));
+        assert_eq!(should_skip_after_failure(2, RepeatMode::Off, true), (3, false));
+        assert_eq!(should_skip_after_failure(0, RepeatMode::One, true), (1, false));
+        assert_eq!(should_skip_after_failure(0, RepeatMode::Off, false), (1, false));
+    }
+}
+
+const MAX_CONSECUTIVE_FAILURES: u32 = 3;
+
+fn should_skip_after_failure(failures_so_far: u32, repeat: RepeatMode, has_next: bool) -> (u32, bool) {
+    let next_count = failures_so_far.saturating_add(1);
+    let do_skip = next_count < MAX_CONSECUTIVE_FAILURES && repeat != RepeatMode::One && has_next;
+    (next_count, do_skip)
 }
 
 fn shuffle_queue_keeping_current_first(queue: &mut Vec<Track>, cur_idx: usize, mut seed: u64) {
