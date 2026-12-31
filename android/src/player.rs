@@ -5,6 +5,7 @@
 //!
 //! There are no polling timers and no permanently held wake lock.
 
+use std::collections::HashSet;
 use std::sync::{Arc, Mutex};
 
 use serde::{Deserialize, Serialize};
@@ -146,6 +147,8 @@ pub struct Player {
     service: Option<Global>,
     foreground: bool,
     pub dirty: bool,
+    /// Changes whenever another list starts playing.
+    pub list: u64,
 }
 
 impl Player {
@@ -170,6 +173,7 @@ impl Player {
             service: None,
             foreground: false,
             dirty: false,
+            list: 0,
         }
     }
 
@@ -244,6 +248,7 @@ impl Player {
     // ---- Queue ----
 
     pub fn play_list(&mut self, env: Env, tracks: Vec<Track>, at: usize) {
+        self.list += 1;
         self.queue = tracks;
         self.original = None;
         self.failures = 0;
@@ -252,8 +257,9 @@ impl Player {
 
     /// Append songs that are not queued yet.
     pub fn extend(&mut self, env: Env, tracks: Vec<Track>) {
+        let mut known: HashSet<String> = self.queue.iter().map(|t| t.id.clone()).collect();
         for t in tracks {
-            if !self.queue.iter().any(|q| q.id == t.id) {
+            if known.insert(t.id.clone()) {
                 if let Some(o) = &mut self.original {
                     o.push(t.clone());
                 }

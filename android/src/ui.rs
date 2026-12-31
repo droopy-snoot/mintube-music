@@ -1,13 +1,14 @@
 //! The interface: plain system widgets inflated from XML. Nothing is drawn unless something
 //! changed, and nothing at all runs while the app is off screen.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Mutex;
 use std::thread;
 
 use crate::auth::{self, AccountProfile, SelectedProfile};
 use crate::fetch::{self, lock};
-use crate::innertube::{self, ListRow, LyricsData, Track, CLIENTS};
+use crate::innertube::{self, BrowsePage, ListRow, LyricsData, Track, CLIENTS};
 use crate::jni::{Env, Global, Obj};
 use crate::player::{system_service, Cmd, Player, Repeat, HERO_PX};
 use crate::r::{color, drawable, id, layout, string};
@@ -97,7 +98,48 @@ struct Lists {
 }
 static LISTS: Mutex<Lists> = Mutex::new(Lists { cells: [Vec::new(), Vec::new()], playing: String::new() });
 const MAIN: i32 = 0;
+
+/// Rows and the token of the page after them.
+pub type Listed = Result<(Vec<ListRow>, Option<String>), String>;
+/// The list on screen has another page that nobody asked for yet.
+static MORE: AtomicBool = AtomicBool::new(false);
+const NEAR_END: usize = 15;
+const PAGE_ROWS: usize = 1000;
+/// Pages queued when a song of a long list is played: about 2,000 songs.
+const QUEUE_PAGES: usize = 20;
 const PANEL: i32 = 1;
+
+fn next_page(token: &str, collections: bool) -> Listed {
+    let agent = innertube::make_agent();
+    let cookie = session::cookie();
+    let visitor = fetch::visitor(cookie.as_deref());
+    let page = BrowsePage::Next(token);
+    innertube::fetch_browse_page(&agent, page, visitor.as_deref(), cookie.as_deref(), collections, PAGE_ROWS)
+}
+
+/// Songs on all pages from `token` on, or as many as could be loaded.
+fn rest(token: String) -> Vec<Track> {
+    let _awake = crate::player::Awake::new(); // The screen may go off right after the tap.
+    let (mut tracks, mut next) = (Vec::new(), Some(token));
+    for _ in 0..QUEUE_PAGES {
+        let Some(token) = next.take() else { break };
+        match next_page(&token, false) {
+            Ok((rows, n)) if !rows.is_empty() => {
+                next = n;
+                tracks.extend(rows.into_iter().filter_map(|r| match r {
+                    ListRow::Track(t) => Some(t),
+                    _ => None,
+                }));
+            }
+            Ok(_) => break,
+            Err(e) => {
+                crate::jni::log(&format!("rest: {e}"));
+                break;
+            }
+        }
+    }
+    tracks
+}
 
 pub fn row_count(list: i32) -> usize {
     lock(&LISTS).cells[list as usize].len()
@@ -106,6 +148,9 @@ pub fn row_count(list: i32) -> usize {
 pub fn row_view(env: Env, list: i32, pos: usize, old: Obj, parent: Obj) -> Obj {
     let lists = lock(&LISTS);
     let cell = lists.cells[list as usize].get(pos);
+    if list == MAIN && pos + NEAR_END >= lists.cells[MAIN as usize].len() && MORE.swap(false, Ordering::Relaxed) {
+        crate::post(Ev::NearEnd);
+    }
     let (want, res) = match cell {
         Some(Cell::Line { .. }) => (id::LINE, layout::LINE),
         _ => (id::ROW_TITLE, layout::ROW),
@@ -224,10 +269,12 @@ pub struct Ui {
     visible: bool,
     page: Option<Page>,
     rows: Vec<ListRow>,
-    /// Pages under an opened collection, with their rows and scroll position.
-    stack: Vec<(Page, Vec<ListRow>, i32)>,
+    /// Pages under an opened collection, with their rows, next page and scroll position.
+    stack: Vec<(Page, Vec<ListRow>, Option<String>, i32)>,
+    /// Token of the page after `rows`.
+    next: Option<String>,
     /// Tabs already loaded; tapping the active tab again refreshes it.
-    loaded: Option<HashMap<Tab, (Vec<ListRow>, i64)>>,
+    loaded: Option<HashMap<Tab, (Vec<ListRow>, Option<String>, i64)>>,
     load: u64,
     now_open: bool,
     panel: Panel,
@@ -260,6 +307,7 @@ impl Ui {
             rows: Vec::new(),
             stack: Vec::new(),
             loaded: None,
+            next: None,
             load: 0,
             now_open: false,
             panel: Panel::Art,
@@ -357,6 +405,17 @@ impl Ui {
             }
             Ev::Page(url) => self.web_page(env, &url),
             Ev::Rows(load, result) if load == self.load => self.rows_loaded(env, result),
+            Ev::NearEnd => self.fetch_more(),
+            Ev::More(load, token, result) => {
+                if load == self.load && self.next.as_ref() == Some(&token) {
+                    self.more_loaded(env, result);
+                }
+            }
+            Ev::Rest(list, tracks) => {
+                if p.list == list {
+                    p.extend(env, tracks);
+                }
+            }
             Ev::Radio(seed, tracks) => {
                 if p.queue.len() == 1 && p.track().is_some_and(|t| t.id == seed) {
                     p.extend(env, tracks);
@@ -483,6 +542,7 @@ impl Ui {
         let refining = self.stack.is_empty() && matches!(self.page, Some(Page::Search(_)));
         self.stack.clear();
         self.page = Some(Page::Search(q));
+        self.next = None;
         if !refining {
             self.rows.clear();
             self.render_rows(env);
@@ -601,10 +661,12 @@ impl Ui {
         self.load += 1;
         self.retry = false;
         self.rows.clear();
+        self.next = None;
         self.page = Some(page.clone());
         if let Page::Tab(tab) = page {
-            if let (false, Some((rows, age))) = (refresh, self.known(tab)) {
+            if let (false, Some((rows, next, age))) = (refresh, self.known(tab)) {
                 self.rows = rows;
+                self.next = next;
                 self.render_rows(env);
                 call!(env, self.view(env, id::LIST), "android/widget/ListView.setSelection(I)V", 0);
                 if age < if tab == Tab::Home { HOME_FRESH } else { LIBRARY_FRESH } {
@@ -635,32 +697,69 @@ impl Ui {
             let visitor = visitor.as_deref();
             let result = match page {
                 Page::Search(_) => return, // Handled by `fetch_search`.
-                Page::Collection(id) => innertube::fetch_browse_rows(&agent, &id, visitor, cookie, false, 200),
+                Page::Collection(id) => {
+                    innertube::fetch_browse_page(&agent, BrowsePage::First(&id), visitor, cookie, false, PAGE_ROWS)
+                }
                 Page::Tab(t) => {
                     let (id, collections) = t.browse().unwrap();
-                    innertube::fetch_browse_rows(&agent, id, visitor, cookie, collections, 150)
+                    innertube::fetch_browse_page(&agent, BrowsePage::First(id), visitor, cookie, collections, PAGE_ROWS)
                 }
             };
             post(Ev::Rows(load, result));
         });
     }
 
+    /// Whether the list on screen shows collections, for the engine's parser.
+    fn collections(&self) -> bool {
+        matches!(self.page, Some(Page::Tab(t)) if t.browse().is_some_and(|b| b.1))
+    }
+
+    fn fetch_more(&mut self) {
+        let Some(token) = self.next.clone() else { return };
+        let (load, collections) = (self.load, self.collections());
+        thread::spawn(move || {
+            let result = next_page(&token, collections);
+            post(Ev::More(load, token, result));
+        });
+    }
+
+    fn more_loaded(&mut self, env: Env, result: Listed) {
+        match result {
+            Ok((rows, next)) => {
+                let key = |r: &ListRow| match r {
+                    ListRow::Track(t) => t.id.clone(),
+                    ListRow::Collection(c) => c.browse_id.clone(),
+                };
+                let mut known: HashSet<String> = self.rows.iter().map(key).collect();
+                let before = self.rows.len();
+                self.rows.extend(rows.into_iter().filter(|r| known.insert(key(r))));
+                // A page without anything new would otherwise be asked for again and again.
+                self.next = next.filter(|_| self.rows.len() > before);
+                self.render_rows(env);
+            }
+            Err(e) => {
+                crate::jni::log(&format!("more: {e}"));
+                MORE.store(true, Ordering::Relaxed); // Asked again when scrolling goes on.
+            }
+        }
+    }
+
     /// Rows of a tab seen before, in this run or an earlier one, with their age in seconds.
-    fn known(&mut self, tab: Tab) -> Option<(Vec<ListRow>, i64)> {
+    fn known(&mut self, tab: Tab) -> Option<(Vec<ListRow>, Option<String>, i64)> {
         let (name, _) = tab.browse()?;
         let now = innertube::now_unix_i64();
         let loaded = self.loaded.get_or_insert_default();
         if !loaded.contains_key(&tab) {
-            let (rows, age) = fetch::load_page(name)?;
-            loaded.insert(tab, (rows, now.saturating_sub(age)));
+            let (rows, next, age) = fetch::load_page(name)?;
+            loaded.insert(tab, (rows, next, now.saturating_sub(age)));
         }
-        let (rows, when) = &loaded[&tab];
-        Some((rows.clone(), now.saturating_sub(*when)))
+        let (rows, next, when) = &loaded[&tab];
+        Some((rows.clone(), next.clone(), now.saturating_sub(*when)))
     }
 
-    fn rows_loaded(&mut self, env: Env, result: Result<Vec<ListRow>, String>) {
+    fn rows_loaded(&mut self, env: Env, result: Listed) {
         let refused = match &result {
-            Ok(rows) => rows.is_empty(),
+            Ok((rows, _)) => rows.is_empty(),
             Err(e) => session::refused(e),
         };
         if self.on_library() {
@@ -678,16 +777,16 @@ impl Ui {
             }
         }
         match result {
-            Ok(rows) => {
+            Ok((rows, next)) => {
                 if let Some(Page::Tab(t)) = &self.page {
                     if let Some((name, _)) = t.browse() {
-                        fetch::save_page(name, &rows);
+                        fetch::save_page(name, &rows, &next);
                     }
                     let loaded = self.loaded.get_or_insert_default();
                     if rows.is_empty() {
                         loaded.remove(t);
                     } else {
-                        loaded.insert(*t, (rows.clone(), innertube::now_unix_i64()));
+                        loaded.insert(*t, (rows.clone(), next.clone(), innertube::now_unix_i64()));
                     }
                 }
                 let list = self.view(env, id::LIST);
@@ -696,6 +795,7 @@ impl Ui {
                     return; // Already scrolling through the previous rows; the new ones wait for the next visit.
                 }
                 self.rows = rows;
+                self.next = next;
                 self.render_rows(env);
                 call!(env, self.view(env, id::LIST), "android/widget/ListView.setSelection(I)V", 0);
             }
@@ -711,6 +811,7 @@ impl Ui {
     }
 
     fn render_rows(&mut self, env: Env) {
+        MORE.store(self.next.is_some(), Ordering::Relaxed);
         lock(&LISTS).cells[MAIN as usize] = self
             .rows
             .iter()
@@ -762,7 +863,7 @@ impl Ui {
                 let list = self.view(env, id::LIST);
                 let at = call!(env, list, "android/widget/AdapterView.getFirstVisiblePosition()I").int();
                 let rows = std::mem::take(&mut self.rows);
-                self.stack.push((self.page.clone().unwrap(), rows, at));
+                self.stack.push((self.page.clone().unwrap(), rows, self.next.take(), at));
                 self.open(env, Page::Collection(c.browse_id), false);
             }
             Some(ListRow::Track(t)) => {
@@ -790,6 +891,10 @@ impl Ui {
                             .collect()
                     };
                     p.play_list(env, tracks(&self.rows), tracks(&self.rows[..pos]).len());
+                    if let Some(token) = self.next.clone() {
+                        let list = p.list;
+                        thread::spawn(move || post(Ev::Rest(list, rest(token))));
+                    }
                 }
             }
             None => {}
@@ -801,11 +906,12 @@ impl Ui {
             self.close_web(env);
         } else if self.now_open {
             self.set_now(env, false);
-        } else if let Some((page, rows, at)) = self.stack.pop() {
+        } else if let Some((page, rows, next, at)) = self.stack.pop() {
             self.load += 1;
             self.retry = false;
             self.page = Some(page);
             self.rows = rows;
+            self.next = next;
             self.render_rows(env);
             call!(env, self.view(env, id::LIST), "android/widget/ListView.setSelection(I)V", at);
         } else if matches!(self.page, Some(Page::Search(_))) {
