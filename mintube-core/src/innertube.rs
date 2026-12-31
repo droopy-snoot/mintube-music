@@ -1306,14 +1306,69 @@ pub fn fetch_browse_rows(
     prefer_collections: bool,
     limit: usize,
 ) -> Result<Vec<ListRow>, String> {
-    let body = json!({
-        "browseId": browse_id,
-        "context": build_client_json(CLIENTS[3], visitor_data),
-    });
+    fetch_browse_page(agent, BrowsePage::First(browse_id), visitor_data, cookie, prefer_collections, limit)
+        .map(|(rows, _)| rows)
+}
+
+pub enum BrowsePage<'a> {
+    First(&'a str),
+    /// Token returned with the page before.
+    #[cfg_attr(not(target_os = "android"), allow(dead_code))]
+    Next(&'a str),
+}
+
+/// One page of a list, and the token of the following page if there is one.
+pub fn fetch_browse_page(
+    agent: &crate::http::Client,
+    page: BrowsePage,
+    visitor_data: Option<&str>,
+    cookie: Option<&str>,
+    prefer_collections: bool,
+    limit: usize,
+) -> Result<(Vec<ListRow>, Option<String>), String> {
+    let (key, value) = match page {
+        BrowsePage::First(id) => ("browseId", id),
+        BrowsePage::Next(token) => ("continuation", token),
+    };
+    let mut body = json!({ "context": build_client_json(CLIENTS[3], visitor_data) });
+    body[key] = json!(value);
     let json = post_ytm_json(agent, BROWSE_URL_YTM, body, cookie)?;
     let mut out = Vec::new();
     collect_rows(&json, &mut out, limit, prefer_collections);
-    Ok(out)
+    Ok((out, next_page_token(&json)))
+}
+
+/// Only the token of the list itself. The one of the surrounding page leads to suggested songs,
+/// which do not belong to the playlist.
+fn next_page_token(v: &Value) -> Option<String> {
+    const LISTS: &[&str] = &[
+        "musicPlaylistShelfRenderer",
+        "musicShelfRenderer",
+        "gridRenderer",
+        "musicPlaylistShelfContinuation",
+        "musicShelfContinuation",
+        "gridContinuation",
+        "appendContinuationItemsAction",
+    ];
+    match v {
+        Value::Object(map) => map.iter().find_map(|(k, child)| {
+            if LISTS.contains(&k.as_str()) {
+                let old = child.pointer("/continuations/0/nextContinuationData/continuation");
+                let new = ["contents", "items", "continuationItems"]
+                    .iter()
+                    .filter_map(|c| child.get(c)?.as_array()?.last())
+                    .find_map(|i| {
+                        i.pointer("/continuationItemRenderer/continuationEndpoint/continuationCommand/token")
+                    });
+                if let Some(token) = old.or(new).and_then(Value::as_str) {
+                    return Some(token.to_owned());
+                }
+            }
+            next_page_token(child)
+        }),
+        Value::Array(items) => items.iter().find_map(next_page_token),
+        _ => None,
+    }
 }
 
 /// Songs, artists, albums and playlists matching a half-typed query. Roughly three times faster
@@ -1952,6 +2007,26 @@ fn collect_rows(v: &Value, out: &mut Vec<ListRow>, limit: usize, prefer_collecti
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn follows_the_list_and_not_its_suggestions() {
+        let item = |t: &str| json!({"continuationItemRenderer": {"continuationEndpoint": {"continuationCommand": {"token": t}}}});
+        let suggestions = json!([{"nextContinuationData": {"continuation": "suggested"}}]);
+        let first = json!({"sectionListRenderer": {
+            "continuations": suggestions,
+            "contents": [{"musicPlaylistShelfRenderer": {"contents": [{}, item("page2")]}}],
+        }});
+        assert_eq!(next_page_token(&first).as_deref(), Some("page2"));
+        let last = json!({"sectionListRenderer": {
+            "continuations": suggestions,
+            "contents": [{"musicPlaylistShelfRenderer": {"contents": [{}]}}],
+        }});
+        assert_eq!(next_page_token(&last), None);
+        let more = json!({"onResponseReceivedActions": [{"appendContinuationItemsAction": {"continuationItems": [{}, item("page3")]}}]});
+        assert_eq!(next_page_token(&more).as_deref(), Some("page3"));
+        let grid = json!({"gridRenderer": {"items": [{}], "continuations": [{"nextContinuationData": {"continuation": "grid2"}}]}});
+        assert_eq!(next_page_token(&grid).as_deref(), Some("grid2"));
+    }
 
     #[test]
     fn parses_expire_visitor_sapisid_and_responsive_item() {

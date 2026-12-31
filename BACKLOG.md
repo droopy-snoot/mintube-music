@@ -19,7 +19,7 @@ Size: **S** an hour or so · **M** a session · **L** several sessions. Order in
 
 - [ ] **Like / unlike** from the player and the notification. (S)
 - [ ] **Page title and "Play all / Shuffle"** at the top of an open playlist, album or artist. (S)
-- [ ] **Long lists.** Playlists and Liked stop at the first page; load more while scrolling. (M)
+- [x] **Long lists.** Playlists, Liked and the other library lists load more while scrolling; playing from one queues the rest too, up to about 2,000 songs.
 - [ ] **Recent searches** when the search box is empty, stored on the phone and easy to clear. (S)
 - [ ] **Add to / remove from playlist, create playlist.** (M)
 - [ ] **Save a whole playlist or album offline**, with progress, only on Wi-Fi by default. (M)

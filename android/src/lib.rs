@@ -56,7 +56,13 @@ pub enum Ev {
     SeekDone(i32),
     Page(String),
     Timer(Timer),
-    Rows(u64, Result<Vec<ListRow>, String>),
+    Rows(u64, ui::Listed),
+    /// The end of the list is near.
+    NearEnd,
+    /// The page after the one with this token.
+    More(u64, String, ui::Listed),
+    /// The rest of a list that is playing.
+    Rest(u64, Vec<Track>),
     Radio(String, Vec<Track>),
     Lyrics(String, Option<LyricsData>),
     /// Result of a session check, and whether the user is waiting for it.

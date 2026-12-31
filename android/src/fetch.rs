@@ -76,22 +76,22 @@ fn page_path(tab: &str) -> PathBuf {
     cache_dir("pages").join(tab)
 }
 
-/// Rows of a tab as last seen, and how many seconds ago that was.
-pub fn load_page(tab: &str) -> Option<(Vec<ListRow>, i64)> {
-    let (when, rows): (i64, Vec<ListRow>) = serde_json::from_slice(&fs::read(page_path(tab)).ok()?).ok()?;
+/// Rows of a tab as last seen, the token of the page after them, and their age in seconds.
+pub fn load_page(tab: &str) -> Option<(Vec<ListRow>, Option<String>, i64)> {
+    let (when, rows, next): (i64, Vec<ListRow>, Option<String>) = serde_json::from_slice(&fs::read(page_path(tab)).ok()?).ok()?;
     // A clock set back counts as very old.
     let age = innertube::now_unix_i64() - when;
-    Some((rows, if age < 0 { i64::MAX } else { age }))
+    Some((rows, next, if age < 0 { i64::MAX } else { age }))
 }
 
-pub fn save_page(tab: &str, rows: &[ListRow]) {
+pub fn save_page(tab: &str, rows: &[ListRow], next: &Option<String>) {
     let (path, tmp) = (page_path(tab), cache_dir("pages").join("tmp"));
     if rows.is_empty() {
         let _ = fs::remove_file(path);
         return;
     }
     let _ = fs::create_dir_all(cache_dir("pages"));
-    if let Ok(json) = serde_json::to_vec(&(innertube::now_unix_i64(), rows)) {
+    if let Ok(json) = serde_json::to_vec(&(innertube::now_unix_i64(), rows, next)) {
         let _ = fs::write(&tmp, json).and_then(|()| fs::rename(&tmp, &path));
     }
 }
