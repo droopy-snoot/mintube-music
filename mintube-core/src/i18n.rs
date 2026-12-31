@@ -58,6 +58,7 @@ pub fn t_for(lang: Lang, key: &'static str) -> &'static str {
         // Status & playback
         "Loading…" => "Carregando…",
         "Searching…" => "Buscando…",
+        "Could not load more" => "Não deu para carregar mais",
         "Resolving…" => "Preparando…",
         "Press S to search" => "Pressione S para buscar",
         "Playing offline" => "Tocando offline",

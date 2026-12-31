@@ -34,11 +34,11 @@ use crate::browser_login::open_incognito_music;
 use crate::i18n::t;
 use crate::img::decode_to_square_rgba;
 use crate::innertube::{
-    cached_audio_for, download_track, ensure_visitor_data, fetch_browse_rows, fetch_cover_bytes,
+    cached_audio_for, download_track, ensure_visitor_data, fetch_browse_page, fetch_cover_bytes,
     fetch_lyrics_data, fetch_mini_cover_bytes, fetch_radio, list_local_downloads, load_cache,
     load_cookie_header, load_volume_pct, local_download_for, make_agent, prefetch_hls_to_cache,
-    resolve_track, save_volume_pct, search_songs, search_suggestions, tidy_audio_cache, CachedUrl,
-    ListRow, LyricLine, LyricsData, ResolverCache, Track, CLIENTS,
+    resolve_track, save_volume_pct, search_songs, search_suggestions, tidy_audio_cache, BrowsePage,
+    CachedUrl, ListRow, LyricLine, LyricsData, ResolverCache, Track, CLIENTS,
 };
 use crate::sixel::{
     compute_art_geometry, compute_mini_side_px, encode_kitty, encode_sixel, encode_sixel_mini,
@@ -167,7 +167,21 @@ enum RightTab {
 struct SubView {
     title: String,
     rows: Vec<ListRow>,
+    paging: Paging,
 }
+
+/// Where a loaded list goes on.
+#[derive(Default)]
+struct Paging {
+    /// New for every loaded list, so that a late page cannot reach another one.
+    id: u64,
+    next: Option<String>,
+    loading: bool,
+    collections: bool,
+}
+
+/// Rows and the token of the page after them.
+type Listed = Result<(Vec<ListRow>, Option<String>), String>;
 
 struct StreamMeta {
     itag: i64,
@@ -185,9 +199,14 @@ enum BgEvent {
     Loaded {
         source: Source,
         sub_title: Option<String>,
-        result: Result<Vec<ListRow>, String>,
+        open_seq: u64,
+        result: Listed,
         ms: u128,
     },
+    /// A further page of the list with this id.
+    More(u64, Listed),
+    /// Songs of the pages not loaded yet, for the queue with this number.
+    Rest(u64, Vec<Track>),
     Resolved {
         track: Track,
         result: Result<(CachedUrl, u128, bool), String>,
@@ -266,6 +285,14 @@ struct App {
     needs_sixel_clear: bool,
     busy: bool,
     lists: [Vec<ListRow>; 8],
+    paging: [Paging; 8],
+    list_seq: u64,
+    /// Changes when the user leaves the place a collection was being opened from.
+    open_seq: u64,
+    /// Changes when another list starts playing.
+    queue_seq: u64,
+    /// List, row count, selection, scroll and height last checked for the next page.
+    last_view: Option<(u64, usize, usize, usize, u16)>,
     sub_view: Option<SubView>,
     queue: Vec<Track>,
     queue_original: Option<Vec<Track>>,
@@ -400,6 +427,11 @@ impl App {
             needs_sixel_clear: false,
             busy: false,
             lists: Default::default(),
+            paging: Default::default(),
+            list_seq: 0,
+            open_seq: 0,
+            queue_seq: 0,
+            last_view: None,
             sub_view: None,
             queue: Vec::new(),
             queue_original: None,
@@ -554,15 +586,8 @@ impl App {
                 self.login_msg = format!("Switched to {} · loading library…", prof.name);
                 self.set_status(format!("Profile: {}", prof.name), false);
                 self.sub_view = None;
-                for src in [
-                    Source::Home,
-                    Source::Playlists,
-                    Source::Fav,
-                    Source::Albums,
-                    Source::Artists,
-                ] {
-                    self.lists[src.index()].clear();
-                }
+                self.open_seq += 1;
+                self.clear_library();
                 self.spawn_auth_refresh(false);
                 if matches!(
                     self.source,
@@ -657,15 +682,32 @@ impl App {
                 self.login_err = false;
                 self.login_msg = "Signed out. Saved cookies removed.".to_owned();
                 self.set_status("Signed out", false);
-                for src in [Source::Home, Source::Playlists, Source::Fav, Source::Albums, Source::Artists] {
-                    self.lists[src.index()].clear();
-                }
+                self.clear_library();
                 self.switch_source(Source::Search);
             }
             Err(e) => {
                 self.login_err = true;
                 self.login_msg = e;
             }
+        }
+    }
+
+    /// Row count and paging id of the list on screen.
+    fn shown_list(&self) -> (usize, u64) {
+        match self.sub_view {
+            Some(ref sv) => (sv.rows.len(), sv.paging.id),
+            None => (self.lists[self.source.index()].len(), self.paging[self.source.index()].id),
+        }
+    }
+
+    fn show_count(&mut self) {
+        self.set_status(format!("{} items", self.shown_list().0), false);
+    }
+
+    fn clear_library(&mut self) {
+        for src in [Source::Home, Source::Playlists, Source::Fav, Source::Albums, Source::Artists] {
+            self.lists[src.index()].clear();
+            self.paging[src.index()] = Paging::default();
         }
     }
 
@@ -681,12 +723,7 @@ impl App {
         if f.is_empty() {
             raw
         } else {
-            raw.into_iter()
-                .filter(|r| {
-                    r.title().to_ascii_lowercase().contains(&f)
-                        || r.subtitle().to_ascii_lowercase().contains(&f)
-                })
-                .collect()
+            raw.into_iter().filter(|r| matches_filter(r, &f)).collect()
         }
     }
 
@@ -698,6 +735,7 @@ impl App {
     fn switch_source(&mut self, src: Source) {
         self.source = src;
         self.sub_view = None;
+        self.open_seq += 1;
         self.filter_text.clear();
         self.needs_sixel_clear = !self.kitty_gfx;
         if src == Source::Downloads {
@@ -736,47 +774,102 @@ impl App {
         }
         self.busy = true;
         self.set_status(t("Loading…"), false);
+        // Home stops at its first page. Elsewhere that page is taken whole, or the rows
+        // between it and the next one would be lost.
+        let limit = if src == Source::Home { 80 } else { PAGE_ROWS };
+        self.spawn_first_page(src, None, browse_id.to_owned(), prefer_col, limit);
+    }
+
+    fn open_collection(&mut self, browse_id: String, title: String) {
+        self.busy = true;
+        self.set_status("Opening…", false);
+        self.open_seq += 1;
+        self.spawn_first_page(self.source, Some(title), browse_id, false, PAGE_ROWS);
+    }
+
+    fn spawn_first_page(
+        &self,
+        source: Source,
+        sub_title: Option<String>,
+        browse_id: String,
+        collections: bool,
+        limit: usize,
+    ) {
         let tx = self.tx.clone();
         let vd = self.visitor_data.clone();
         let cookie = self.cookie.clone();
         let agent = Arc::clone(&self.http_client);
+        let open_seq = self.open_seq;
         thread::spawn(move || {
             let t0 = Instant::now();
-            let result = fetch_browse_rows(
+            let result = fetch_browse_page(
                 &agent,
-                browse_id,
+                BrowsePage::First(&browse_id),
                 vd.as_deref(),
                 cookie.as_deref(),
-                prefer_col,
-                80,
+                collections,
+                limit,
             );
             let _ = tx.send(BgEvent::Loaded {
-                source: src,
-                sub_title: None,
+                source,
+                sub_title,
+                open_seq,
                 result,
                 ms: t0.elapsed().as_millis(),
             });
         });
     }
 
-    fn open_collection(&mut self, browse_id: String, title: String) {
-        self.busy = true;
-        self.set_status("Opening…", false);
+    /// Asks for the next page of the list on screen when the selection or the last visible row
+    /// is near its end. Does nothing until one of them or the list changes, so that a failed
+    /// page is only asked for again when the user moves.
+    fn load_more_if_near_end(&mut self, shown: usize) {
+        let selected = self.list_state.selected().unwrap_or(0);
+        let offset = self.list_state.offset();
+        let height = self.last_list_area.height;
+        let (len, paging) = match self.sub_view {
+            Some(ref mut sv) => (sv.rows.len(), &mut sv.paging),
+            None => {
+                let i = self.source.index();
+                (self.lists[i].len(), &mut self.paging[i])
+            }
+        };
+        let view = Some((paging.id, len, selected, offset, height));
+        if self.last_view == view {
+            return;
+        }
+        self.last_view = view;
+        if paging.loading || !near_end(selected, offset, height as usize, shown) {
+            return;
+        }
+        let Some(token) = paging.next.clone() else {
+            return;
+        };
+        paging.loading = true;
+        let (id, collections) = (paging.id, paging.collections);
         let tx = self.tx.clone();
         let vd = self.visitor_data.clone();
         let cookie = self.cookie.clone();
-        let source = self.source;
         let agent = Arc::clone(&self.http_client);
         thread::spawn(move || {
-            let t0 = Instant::now();
-            let result =
-                fetch_browse_rows(&agent, &browse_id, vd.as_deref(), cookie.as_deref(), false, 150);
-            let _ = tx.send(BgEvent::Loaded {
-                source,
-                sub_title: Some(title),
-                result,
-                ms: t0.elapsed().as_millis(),
+            let result = next_page(&agent, &token, vd.as_deref(), cookie.as_deref(), collections);
+            let _ = tx.send(BgEvent::More(id, result));
+        });
+    }
+
+    /// Fetches the pages not loaded yet of the list that has just started playing.
+    fn spawn_rest(&self, token: String) {
+        let tx = self.tx.clone();
+        let vd = self.visitor_data.clone();
+        let cookie = self.cookie.clone();
+        let agent = Arc::clone(&self.http_client);
+        let seq = self.queue_seq;
+        let filter = self.filter_text.trim().to_ascii_lowercase();
+        thread::spawn(move || {
+            let tracks = rest_tracks(token, &filter, |token| {
+                next_page(&agent, token, vd.as_deref(), cookie.as_deref(), false)
             });
+            let _ = tx.send(BgEvent::Rest(seq, tracks));
         });
     }
 
@@ -814,6 +907,7 @@ impl App {
 
     fn start_search(&mut self, q: String) {
         self.search_seq += 1;
+        self.open_seq += 1;
         self.search_complete = false;
         self.live_query = q;
         let refining = self.source == Source::Search && self.sub_view.is_none();
@@ -980,7 +1074,9 @@ impl App {
                 // One song from Search or Home starts a radio queue; playlists/albums play in order.
                 let start_radio = self.sub_view.is_none()
                     && matches!(self.source, Source::Search | Source::Home);
+                let mut rest = None;
                 if self.source != Source::Queue {
+                    self.queue_seq += 1;
                     self.queue_original = None;
                     self.shuffle = false;
                     if start_radio {
@@ -997,6 +1093,10 @@ impl App {
                         let pos = tracks.iter().position(|t| t.id == track.id).unwrap_or(0);
                         self.queue = tracks;
                         self.queue_idx = Some(pos);
+                        rest = match self.sub_view {
+                            Some(ref sv) => sv.paging.next.clone(),
+                            None => self.paging[self.source.index()].next.clone(),
+                        };
                     }
                 } else {
                     self.queue_idx = self.queue.iter().position(|t| t.id == track.id);
@@ -1004,6 +1104,9 @@ impl App {
                 self.start_track(track.clone());
                 if start_radio {
                     self.spawn_radio(track.id);
+                }
+                if let Some(token) = rest {
+                    self.spawn_rest(token);
                 }
             }
         }
@@ -1116,13 +1219,7 @@ impl App {
             if !self.queue.is_empty() {
                 self.queue_original = Some(self.queue.clone());
                 let cur = self.queue_idx.unwrap_or(0).min(self.queue.len() - 1);
-                let seed = std::time::SystemTime::now()
-                    .duration_since(std::time::UNIX_EPOCH)
-                    .map(|d| d.as_nanos() as u64)
-                    .unwrap_or(1)
-                    ^ (self as *const _ as u64)
-                    | 1;
-                shuffle_queue_keeping_current_first(&mut self.queue, cur, seed);
+                shuffle_queue_keeping_current_first(&mut self.queue, cur, shuffle_seed());
                 self.queue_idx = Some(0);
             }
             self.set_status(t("Shuffle on"), false);
@@ -1288,6 +1385,7 @@ impl App {
         let cur = self.list_state.selected().unwrap_or(0) as isize;
         let next = (cur + delta).clamp(0, len as isize - 1) as usize;
         self.list_state.select(Some(next));
+        self.last_view = None;
     }
 
     fn ensure_media_controls(&mut self) {
@@ -1367,19 +1465,35 @@ impl App {
             dirty = true;
             match evt {
                 BgEvent::Loaded {
+                    sub_title: Some(_),
+                    open_seq,
+                    ..
+                } if open_seq != self.open_seq => {
+                    self.busy = false;
+                }
+                BgEvent::Loaded {
                     source,
                     sub_title,
-                    result: Ok(rows),
+                    result: Ok((rows, next)),
                     ms,
+                    ..
                 } => {
                     self.busy = false;
                     let count = rows.len();
+                    self.list_seq += 1;
+                    let paging = Paging {
+                        id: self.list_seq,
+                        next: next.filter(|_| source != Source::Home || sub_title.is_some()),
+                        loading: false,
+                        collections: sub_title.is_none() && source.browse_info().is_some_and(|b| b.1),
+                    };
                     if let Some(title) = sub_title {
-                        self.sub_view = Some(SubView { title, rows });
+                        self.sub_view = Some(SubView { title, rows, paging });
                         self.list_state.select((count > 0).then_some(0));
                         self.needs_sixel_clear = !self.kitty_gfx;
                     } else {
                         self.lists[source.index()] = rows;
+                        self.paging[source.index()] = paging;
                         if self.source == source && self.sub_view.is_none() {
                             self.list_state.select((count > 0).then_some(0));
                             self.needs_sixel_clear = !self.kitty_gfx;
@@ -1390,6 +1504,26 @@ impl App {
                 BgEvent::Loaded { result: Err(e), .. } => {
                     self.busy = false;
                     self.set_status(truncate_w(&e, 40), true);
+                }
+                BgEvent::More(id, result) => {
+                    let done = apply_more(&mut self.lists, &mut self.paging, &mut self.sub_view, id, result);
+                    if done == Some(false) {
+                        self.set_status(t("Could not load more"), true);
+                    } else if done.is_some() && self.shown_list().1 == id {
+                        self.show_count();
+                    }
+                }
+                BgEvent::Rest(seq, tracks) => {
+                    if seq == self.queue_seq {
+                        extend_queue(
+                            &mut self.queue,
+                            &mut self.queue_original,
+                            self.queue_idx,
+                            tracks,
+                            shuffle_seed(),
+                        );
+                        self.prefetch_next_in_queue();
+                    }
                 }
                 BgEvent::Resolved {
                     track,
@@ -3105,6 +3239,7 @@ pub fn run() -> io::Result<()> {
                         draw_login_modal(f, area, &mut app);
                     }
                 })?;
+                app.load_more_if_near_end(visible.len());
 
                 // Emit full-color album art / exact MinTube logo (Kitty lossless RGBA or Sixel).
                 if drew_right && !app.show_help && !app.show_login && term_area.width > 0 && term_area.height > 0 {
@@ -3429,6 +3564,8 @@ pub fn run() -> io::Result<()> {
                             }
                             KeyCode::Esc | KeyCode::Backspace | KeyCode::Char('h') => {
                                 if app.sub_view.take().is_some() {
+                                    app.open_seq += 1;
+                                    app.show_count();
                                     app.list_state.select(Some(0));
                                     app.needs_sixel_clear = !app.kitty_gfx;
                                 }
@@ -3436,7 +3573,10 @@ pub fn run() -> io::Result<()> {
                             KeyCode::Char('j') | KeyCode::Down => app.move_sel(1),
                             KeyCode::Char('k') | KeyCode::Up => app.move_sel(-1),
                             KeyCode::Char('g') => app.list_state.select((!visible.is_empty()).then_some(0)),
-                            KeyCode::Char('G') => app.list_state.select(visible.len().checked_sub(1)),
+                            KeyCode::Char('G') => {
+                                app.list_state.select(visible.len().checked_sub(1));
+                                app.last_view = None;
+                            }
                             KeyCode::Enter | KeyCode::Char('l') => app.activate_selected(),
                             KeyCode::Char(' ') => app.audio.toggle_pause(),
                             KeyCode::Char('n') => app.skip(1, false),
@@ -3457,6 +3597,7 @@ pub fn run() -> io::Result<()> {
                             }
                             KeyCode::Char('C') => {
                                 app.queue.clear();
+                                app.queue_seq += 1;
                                 app.queue_original = None;
                                 app.shuffle = false;
                                 app.queue_idx = None;
@@ -3667,6 +3808,109 @@ pub fn run() -> io::Result<()> {
 mod tests {
     use super::*;
 
+    fn song(id: &str) -> Track {
+        Track {
+            id: id.to_owned(),
+            title: id.to_owned(),
+            artist: String::new(),
+            duration: String::new(),
+            local_path: None,
+            thumb_url: None,
+        }
+    }
+
+    fn songs(ids: &[&str]) -> Vec<ListRow> {
+        ids.iter().map(|id| ListRow::Track(song(id))).collect()
+    }
+
+    fn ids(rows: &[ListRow]) -> Vec<&str> {
+        rows.iter().map(|r| r.title()).collect()
+    }
+
+    fn page(rows: &[&str], next: Option<&str>) -> Listed {
+        Ok((songs(rows), next.map(str::to_owned)))
+    }
+
+    #[test]
+    fn a_further_page_reaches_only_the_list_that_asked_for_it() {
+        let mut lists: [Vec<ListRow>; 8] = Default::default();
+        let mut paging: [Paging; 8] = Default::default();
+        let fav = Source::Fav.index();
+        lists[fav] = songs(&["a", "b"]);
+        paging[fav] = Paging { id: 1, next: Some("p2".into()), loading: true, collections: false };
+        let mut sub = Some(SubView {
+            title: "list".into(),
+            rows: songs(&["x"]),
+            paging: Paging { id: 2, next: Some("q2".into()), loading: true, collections: false },
+        });
+
+        // Repeated rows are skipped, and only the asking list grows.
+        let done = apply_more(&mut lists, &mut paging, &mut sub, 2, page(&["x", "y", "y"], Some("q3")));
+        assert_eq!(done, Some(true));
+        assert_eq!(ids(&sub.as_ref().unwrap().rows), ["x", "y"]);
+        assert_eq!(sub.as_ref().unwrap().paging.next.as_deref(), Some("q3"));
+        assert_eq!(ids(&lists[fav]), ["a", "b"]);
+
+        // A failure keeps rows and token.
+        let done = apply_more(&mut lists, &mut paging, &mut sub, 1, Err("offline".into()));
+        assert_eq!(done, Some(false));
+        assert_eq!(ids(&lists[fav]), ["a", "b"]);
+        assert_eq!(paging[fav].next.as_deref(), Some("p2"));
+        assert!(!paging[fav].loading);
+
+        // A page with nothing new ends the list.
+        apply_more(&mut lists, &mut paging, &mut sub, 1, page(&["b"], Some("p3")));
+        assert_eq!(paging[fav].next, None);
+
+        // After going back, the late page of the closed list is dropped.
+        sub = None;
+        let done = apply_more(&mut lists, &mut paging, &mut sub, 2, page(&["z"], None));
+        assert_eq!(done, None);
+        assert_eq!(ids(&lists[fav]), ["a", "b"]);
+    }
+
+    #[test]
+    fn the_rest_of_a_list_is_bounded_and_survives_a_failure() {
+        let mut n = 0;
+        let tracks = rest_tracks("t".into(), "", |_| {
+            n += 1;
+            page(&[&format!("s{n}")], Some("t"))
+        });
+        assert_eq!((n, tracks.len()), (QUEUE_PAGES, QUEUE_PAGES));
+
+        let tracks = rest_tracks("t1".into(), "a", |token| match token {
+            "t1" => page(&["a1", "b1"], Some("t2")),
+            _ => Err("offline".into()),
+        });
+        assert_eq!(tracks.iter().map(|t| t.id.as_str()).collect::<Vec<_>>(), ["a1"]);
+    }
+
+    #[test]
+    fn the_rest_of_a_list_keeps_the_unshuffled_order() {
+        let order = |q: &[Track]| q.iter().map(|t| t.id.clone()).collect::<Vec<_>>();
+        let mut queue = vec![song("a"), song("b")];
+        extend_queue(&mut queue, &mut None, Some(0), vec![song("b"), song("c"), song("d")], 7);
+        assert_eq!(order(&queue), ["a", "b", "c", "d"]);
+
+        // Shuffled: played and current songs stay put.
+        let mut queue = vec![song("b"), song("a"), song("c")];
+        let mut orig = Some(vec![song("a"), song("b"), song("c")]);
+        extend_queue(&mut queue, &mut orig, Some(1), vec![song("d"), song("e")], 7);
+        assert_eq!(order(orig.as_ref().unwrap()), ["a", "b", "c", "d", "e"]);
+        assert_eq!(order(&queue)[..2], ["b", "a"]);
+        let mut all = order(&queue);
+        all.sort();
+        assert_eq!(all, ["a", "b", "c", "d", "e"]);
+    }
+
+    #[test]
+    fn a_page_is_wanted_near_the_end_only() {
+        assert!(!near_end(0, 0, 20, 100));
+        assert!(near_end(84, 70, 15, 100));
+        assert!(near_end(0, 65, 20, 100));
+        assert!(near_end(0, 0, 20, 30));
+    }
+
     #[test]
     fn layout_helpers_handle_wrapping_emoji_and_kinds() {
         assert_eq!(truncate_w("Gym Hardstyle 2026 💪 Top 100", 24).width() <= 24, true);
@@ -3828,6 +4072,109 @@ mod tests {
     }
 }
 
+const PAGE_ROWS: usize = 1000;
+const NEAR_END: usize = 15;
+/// Pages queued when a song of a long list is played: about 2,000 songs.
+const QUEUE_PAGES: usize = 20;
+
+fn matches_filter(row: &ListRow, filter: &str) -> bool {
+    row.title().to_ascii_lowercase().contains(filter)
+        || row.subtitle().to_ascii_lowercase().contains(filter)
+}
+
+fn near_end(selected: usize, offset: usize, height: usize, len: usize) -> bool {
+    (selected + 1).max(offset + height) + NEAR_END >= len
+}
+
+fn next_page(
+    agent: &crate::http::Client,
+    token: &str,
+    visitor_data: Option<&str>,
+    cookie: Option<&str>,
+    collections: bool,
+) -> Listed {
+    fetch_browse_page(agent, BrowsePage::Next(token), visitor_data, cookie, collections, PAGE_ROWS)
+}
+
+/// Adds a further page to the list that asked for it. `None` if that list is gone, `false` if
+/// the page failed.
+fn apply_more(
+    lists: &mut [Vec<ListRow>; 8],
+    paging: &mut [Paging; 8],
+    sub_view: &mut Option<SubView>,
+    id: u64,
+    result: Listed,
+) -> Option<bool> {
+    let (rows, paging) = match sub_view {
+        Some(sv) if sv.paging.id == id => (&mut sv.rows, &mut sv.paging),
+        _ => lists.iter_mut().zip(paging).find(|(_, p)| p.id == id)?,
+    };
+    paging.loading = false;
+    let Ok((page, next)) = result else {
+        return Some(false);
+    };
+    let key = |r: &ListRow| match r {
+        ListRow::Track(t) => t.id.clone(),
+        ListRow::Collection(c) => c.browse_id.clone(),
+    };
+    let mut known: HashSet<String> = rows.iter().map(key).collect();
+    let before = rows.len();
+    rows.extend(page.into_iter().filter(|r| known.insert(key(r))));
+    // A page without anything new would otherwise be asked for again and again.
+    paging.next = next.filter(|_| rows.len() > before);
+    Some(true)
+}
+
+/// Songs on the pages from `token` on, or as many as could be loaded.
+fn rest_tracks(token: String, filter: &str, mut fetch: impl FnMut(&str) -> Listed) -> Vec<Track> {
+    let (mut tracks, mut next) = (Vec::new(), Some(token));
+    for _ in 0..QUEUE_PAGES {
+        let Some(token) = next.take() else { break };
+        let Ok((rows, following)) = fetch(&token) else { break };
+        if rows.is_empty() {
+            break;
+        }
+        next = following;
+        tracks.extend(rows.into_iter().filter(|r| matches_filter(r, filter)).filter_map(|r| {
+            match r {
+                ListRow::Track(t) => Some(t),
+                ListRow::Collection(_) => None,
+            }
+        }));
+    }
+    tracks
+}
+
+/// Appends the rest of the playing list. With shuffle on, the new songs are mixed with the
+/// ones still to come, and the unshuffled order gets them at its end.
+fn extend_queue(
+    queue: &mut Vec<Track>,
+    queue_original: &mut Option<Vec<Track>>,
+    queue_idx: Option<usize>,
+    tracks: Vec<Track>,
+    seed: u64,
+) {
+    if let Some(orig) = queue_original.as_mut() {
+        merge_radio_tracks(orig, tracks.clone());
+    }
+    if merge_radio_tracks(queue, tracks) == 0 || queue_original.is_none() {
+        return;
+    }
+    let mut ahead = queue.split_off(queue_idx.unwrap_or(0).min(queue.len()));
+    shuffle_queue_keeping_current_first(&mut ahead, 0, seed);
+    queue.append(&mut ahead);
+}
+
+fn shuffle_seed() -> u64 {
+    static CALLS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_nanos() as u64)
+        .unwrap_or(1)
+        ^ CALLS.fetch_add(0x9E37_79B9_7F4A_7C15, std::sync::atomic::Ordering::Relaxed)
+        | 1
+}
+
 const SUGGEST_DELAY: Duration = Duration::from_millis(120);
 const SETTLE_DELAY: Duration = Duration::from_millis(700);
 
@@ -3958,4 +4305,3 @@ fn merge_radio_tracks(queue: &mut Vec<Track>, radio: Vec<Track>) -> usize {
     }
     added
 }
-
