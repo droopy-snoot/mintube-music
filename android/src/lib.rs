@@ -181,6 +181,11 @@ pub fn register_source(serial: i32, fetch: Arc<Fetch>) {
 impl App {
     fn handle(&mut self, env: Env, ev: Ev) {
         let p = &mut self.player;
+        match &ev {
+            Ev::Create(_) => p.restore(),
+            Ev::Stop => p.save(env),
+            _ => {}
+        }
         match ev {
             Ev::Playable(id) => p.on_playable(env, &id),
             Ev::Fetched(id) => p.on_fetched(env, &id),
@@ -198,6 +203,7 @@ impl App {
             other => self.ui.handle(env, other, p),
         }
         if std::mem::take(&mut self.player.dirty) {
+            self.player.save(env);
             self.player.publish(env);
             self.ui.player_changed(env, &mut self.player);
         }

@@ -7,11 +7,14 @@
 
 use std::sync::{Arc, Mutex};
 
+use serde::{Deserialize, Serialize};
+
 use crate::classes::PACKAGE;
 use crate::fetch::{self, Fetch};
 use crate::innertube::{now_unix_i64, Track};
 use crate::jni::{Env, Global, Obj};
 use crate::r::{drawable, string};
+use crate::ui::clock;
 use crate::{art, cancel, context, later, text, toast, Timer};
 
 const IDLE_MS: i64 = 10 * 60 * 1000;
@@ -30,11 +33,21 @@ pub enum Cmd {
     Seek(i64),
 }
 
-#[derive(Clone, Copy, PartialEq, Eq)]
+#[derive(Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub enum Repeat {
     Off,
     All,
     One,
+}
+
+/// What is needed to continue after the system closed the app.
+#[derive(Serialize, Deserialize)]
+pub struct Saved {
+    queue: Vec<Track>,
+    original: Option<Vec<Track>>,
+    pos: usize,
+    at: i64,
+    repeat: Repeat,
 }
 
 /// Keeps the CPU up, with a hard timeout, only while a song is being fetched or started.
@@ -190,6 +203,42 @@ impl Player {
         }
         let listed = self.track().map_or("", |t| &t.duration);
         listed.split(':').try_fold(0i64, |acc, p| Some(acc * 60 + p.parse::<i64>().ok()?)).unwrap_or(0) * 1000
+    }
+
+    // ---- Surviving the process ----
+
+    /// Remember the queue and position. Called on real changes and when the app is left, so a
+    /// song playing with the screen off costs one small write.
+    pub fn save(&mut self, env: Env) {
+        if self.queue.is_empty() {
+            return;
+        }
+        let (at, dur) = (self.position(env), self.duration(env));
+        let track = &mut self.queue[self.pos];
+        if track.duration.is_empty() && dur > 0 {
+            track.duration = clock(dur); // Suggestions come without one.
+        }
+        fetch::save_queue(&Saved {
+            queue: self.queue.clone(),
+            original: self.original.clone(),
+            pos: self.pos,
+            at,
+            repeat: self.repeat,
+        });
+    }
+
+    /// Bring back the last queue, paused. Nothing is fetched until the user presses play.
+    pub fn restore(&mut self) {
+        if !self.queue.is_empty() {
+            return;
+        }
+        let Some(s) = fetch::load_queue().filter(|s| s.pos < s.queue.len()) else { return };
+        self.queue = s.queue;
+        self.original = s.original;
+        self.pos = s.pos;
+        self.resume_at = s.at.max(0);
+        self.repeat = s.repeat;
+        self.dirty = true;
     }
 
     // ---- Queue ----
