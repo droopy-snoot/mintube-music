@@ -28,7 +28,7 @@
 
 ## Why MinTube Music?
 
-| Metric | Electron / Web | MinTube Music `v1.2.1` | Android `v1.0.0` |
+| Metric | Electron / Web | MinTube Music `v1.2.1` | Android `v1.1.0` |
 | --- | --- | --- | --- |
 | **Binary size** | `150–300+ MB` | **`1.57 MB`** (Windows) · **`2.3 MB`** (Linux) | **`2.2 MB`** APK covering three CPU types |
 | **Memory** | `250–500 MB` | **`~15 MB`** private RAM | **`~22 MB`** private RAM playing with the screen off · **`~40 MB`** on screen |
@@ -37,7 +37,7 @@
 | **Album art** | Browser GPU compositor | **Lossless Kitty Graphics** (`kitty`/`ghostty`) + **RLE Sixel** (Windows Terminal/`foot`/`wezterm`) | System image views, drawn by the phone's GPU |
 | **Audio buffer** | Unbounded growth | **Sliding HTTP `Range` window** (`512 KB` back / `1 MB` ahead) | **Whole song saved to disk in one burst**, then the network rests (`256 MB` cache) |
 
-<sub>Android figures come from an Android 15 x86-64 emulator, not a phone. Resolve is the time to look up a song and receive its first `16 KB`, over 21 songs.</sub>
+<sub>Android figures come from an Android 15 x86-64 emulator, not a phone, using a build made shortly before `v1.1.0`. Resolve is the time to look up a song and receive its first `16 KB`, over 21 songs.</sub>
 
 ---
 
