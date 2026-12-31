@@ -169,7 +169,7 @@ enum RightTab {
 
 struct SubView {
     title: String,
-    rows: Vec<ListRow>,
+    rows: Rows,
     paging: Paging,
 }
 
@@ -182,6 +182,9 @@ struct Paging {
     loading: bool,
     collections: bool,
 }
+
+/// Shared, so that a frame can hold the list on screen without copying it.
+type Rows = Arc<Vec<ListRow>>;
 
 /// Rows and the token of the page after them.
 type Listed = Result<(Vec<ListRow>, Option<String>), String>;
@@ -290,7 +293,7 @@ struct App {
     last_art_area: Rect,
     needs_sixel_clear: bool,
     busy: bool,
-    lists: [Vec<ListRow>; 8],
+    lists: [Rows; 8],
     paging: [Paging; 8],
     list_seq: u64,
     /// Changes when the user leaves the place a collection was being opened from.
@@ -502,7 +505,7 @@ impl App {
             media_attempted: false,
             last_media_state: (None, false, false, 0),
         };
-        app.lists[Source::Downloads.index()] = list_local_downloads();
+        app.lists[Source::Downloads.index()] = list_local_downloads().into();
         if app.cookie.is_some() {
             app.load_source(Source::Home, false);
             app.spawn_auth_refresh(false);
@@ -781,14 +784,14 @@ impl App {
         self.likes.forget();
         self.fav_stale = false;
         for src in [Source::Home, Source::Playlists, Source::Fav, Source::Albums, Source::Artists] {
-            self.lists[src.index()].clear();
+            self.lists[src.index()] = Rows::default();
             self.paging[src.index()] = Paging::default();
         }
     }
 
-    fn visible_rows(&self) -> Vec<ListRow> {
-        let raw: Vec<ListRow> = if self.source == Source::Queue {
-            self.queue.iter().cloned().map(ListRow::Track).collect()
+    fn visible_rows(&self) -> Rows {
+        let raw: Rows = if self.source == Source::Queue {
+            Arc::new(self.queue.iter().cloned().map(ListRow::Track).collect())
         } else if let Some(ref sv) = self.sub_view {
             sv.rows.clone()
         } else {
@@ -798,7 +801,7 @@ impl App {
         if f.is_empty() {
             raw
         } else {
-            raw.into_iter().filter(|r| matches_filter(r, &f)).collect()
+            Arc::new(raw.iter().filter(|r| matches_filter(r, &f)).cloned().collect())
         }
     }
 
@@ -814,11 +817,11 @@ impl App {
         self.filter_text.clear();
         self.needs_sixel_clear = !self.kitty_gfx;
         if src == Source::Fav && self.fav_stale {
-            self.lists[src.index()].clear();
+            self.lists[src.index()] = Rows::default();
             self.paging[src.index()] = Paging::default();
         }
         if src == Source::Downloads {
-            self.lists[src.index()] = list_local_downloads();
+            self.lists[src.index()] = list_local_downloads().into();
             self.set_status(format!("{} offline", self.lists[src.index()].len()), false);
         } else if src == Source::Queue {
             self.set_status(format!("{} queued", self.queue.len()), false);
@@ -833,7 +836,7 @@ impl App {
 
     fn load_source(&mut self, src: Source, force: bool) {
         if src == Source::Downloads {
-            self.lists[src.index()] = list_local_downloads();
+            self.lists[src.index()] = list_local_downloads().into();
             self.set_status(format!("{} offline", self.lists[src.index()].len()), false);
             return;
         }
@@ -964,7 +967,7 @@ impl App {
         if q.chars().count() < 2 {
             self.leave_search();
             if q.is_empty() && self.source == Source::Search && self.sub_view.is_none() {
-                self.lists[Source::Search.index()].clear();
+                self.lists[Source::Search.index()] = Rows::default();
                 self.list_state.select(Some(0));
             }
             return;
@@ -997,7 +1000,7 @@ impl App {
         self.sub_view = None;
         self.filter_text.clear();
         if !refining {
-            self.lists[Source::Search.index()].clear();
+            self.lists[Source::Search.index()] = Rows::default();
             self.list_state.select(Some(0));
             self.needs_sixel_clear = !self.kitty_gfx;
         }
@@ -1181,7 +1184,7 @@ impl App {
     }
 
     /// Plays `track`, with the songs of `rows` as the queue unless it is on screen already.
-    fn play_track(&mut self, rows: Vec<ListRow>, track: Track, shuffled: bool) {
+    fn play_track(&mut self, rows: Rows, track: Track, shuffled: bool) {
         self.consecutive_failures = 0;
         self.failed_track_id = None;
         // One song from Search or Home starts a radio queue; playlists/albums play in order.
@@ -1196,7 +1199,7 @@ impl App {
                 self.queue = vec![track.clone()];
                 self.queue_idx = Some(0);
             } else {
-                let tracks = tracks_of(rows);
+                let tracks = tracks_of(&rows);
                 let pos = tracks.iter().position(|t| t.id == track.id).unwrap_or(0);
                 self.queue = tracks;
                 self.queue_idx = Some(pos);
@@ -1229,7 +1232,7 @@ impl App {
             return;
         }
         let rows = self.visible_rows();
-        let tracks = tracks_of(rows.clone());
+        let tracks = tracks_of(&rows);
         let at = if shuffled { random_index(shuffle_seed(), tracks.len()) } else { 0 };
         if let Some(track) = tracks.get(at).cloned() {
             self.play_track(rows, track, shuffled);
@@ -1628,11 +1631,11 @@ impl App {
                         collections: sub_title.is_none() && source.browse_info().is_some_and(|b| b.1),
                     };
                     if let Some(title) = sub_title {
-                        self.sub_view = Some(SubView { title, rows, paging });
+                        self.sub_view = Some(SubView { title, rows: rows.into(), paging });
                         self.list_state.select((count > 0).then_some(0));
                         self.needs_sixel_clear = !self.kitty_gfx;
                     } else {
-                        self.lists[source.index()] = rows;
+                        self.lists[source.index()] = rows.into();
                         self.paging[source.index()] = paging;
                         if self.source == source && self.sub_view.is_none() {
                             self.list_state.select((count > 0).then_some(0));
@@ -1779,7 +1782,7 @@ impl App {
                 }
                 BgEvent::Downloaded(Ok(name)) => {
                     self.busy = false;
-                    self.lists[Source::Downloads.index()] = list_local_downloads();
+                    self.lists[Source::Downloads.index()] = list_local_downloads().into();
                     self.set_status(format!("Saved {}", truncate_w(&name, 26)), false);
                 }
                 BgEvent::Downloaded(Err(e)) => {
@@ -1927,7 +1930,7 @@ impl App {
                     let mut new_status: Option<(String, bool)> = None;
                     let mut clear_busy = false;
                     let changed = apply_search_found(
-                        &mut self.lists[Source::Search.index()],
+                        Arc::make_mut(&mut self.lists[Source::Search.index()]),
                         self.search_seq,
                         &mut self.search_suggested,
                         &mut self.search_complete,
@@ -2787,9 +2790,15 @@ fn draw_main(f: &mut ratatui::Frame, area: Rect, app: &mut App, visible: &[ListR
 
     let cur_id = app.current.as_ref().map(|c| c.id.as_str());
     let selected = app.list_state.selected();
+    // Only the rows on screen are built: a list can have thousands, and this runs for every frame.
+    let height = chunks[3].height as usize;
+    let first = first_row(app.list_state.offset(), selected, height, visible.len());
+    *app.list_state.offset_mut() = first;
     let items: Vec<ListItem> = visible
         .iter()
         .enumerate()
+        .skip(first)
+        .take(height)
         .map(|(i, row)| {
             let is_sel = selected == Some(i);
             let bg = if is_sel { SEL_BG } else { BG };
@@ -2856,7 +2865,7 @@ fn draw_main(f: &mut ratatui::Frame, area: Rect, app: &mut App, visible: &[ListR
         })
         .collect();
 
-    f.render_stateful_widget(List::new(items).style(Style::default().bg(BG)), chunks[3], &mut app.list_state);
+    f.render_widget(List::new(items).style(Style::default().bg(BG)), chunks[3]);
 }
 
 fn draw_player_dock(
@@ -4056,14 +4065,14 @@ mod tests {
 
     #[test]
     fn a_further_page_reaches_only_the_list_that_asked_for_it() {
-        let mut lists: [Vec<ListRow>; 8] = Default::default();
+        let mut lists: [Rows; 8] = Default::default();
         let mut paging: [Paging; 8] = Default::default();
         let fav = Source::Fav.index();
-        lists[fav] = songs(&["a", "b"]);
+        lists[fav] = songs(&["a", "b"]).into();
         paging[fav] = Paging { id: 1, next: Some("p2".into()), loading: true, collections: false };
         let mut sub = Some(SubView {
             title: "list".into(),
-            rows: songs(&["x"]),
+            rows: songs(&["x"]).into(),
             paging: Paging { id: 2, next: Some("q2".into()), loading: true, collections: false },
         });
 
@@ -4141,6 +4150,25 @@ mod tests {
         let starts: HashSet<usize> = (0..200u64).map(|n| random_index(n * 100 | 1, 4)).collect();
         assert_eq!(starts.len(), 4);
         assert_eq!(random_index(7, 0), 0);
+    }
+
+    #[test]
+    fn the_first_row_matches_the_list_widget() {
+        use ratatui::{buffer::Buffer, widgets::StatefulWidget};
+        for len in [1usize, 5, 30] {
+            for height in [1u16, 4, 10] {
+                for offset in 0..len + 3 {
+                    for selected in (0..len).map(Some).chain([None]) {
+                        let area = Rect::new(0, 0, 8, height);
+                        let mut state = ListState::default().with_offset(offset).with_selected(selected);
+                        let items = (0..len).map(|i| ListItem::new(i.to_string()));
+                        StatefulWidget::render(List::new(items), area, &mut Buffer::empty(area), &mut state);
+                        let ours = first_row(offset, selected, height as usize, len);
+                        assert_eq!(ours, state.offset(), "{len} {height} {offset} {selected:?}");
+                    }
+                }
+            }
+        }
     }
 
     #[test]
@@ -4312,15 +4340,25 @@ mod tests {
     }
 }
 
+/// First row on screen: moves only as far as needed to show the selected one.
+fn first_row(offset: usize, selected: Option<usize>, height: usize, len: usize) -> usize {
+    let first = offset.min(len.saturating_sub(1));
+    match selected.map(|s| s.min(len.saturating_sub(1))) {
+        Some(s) if s < first => s,
+        Some(s) if height > 0 && s >= first + height => s + 1 - height,
+        _ => first,
+    }
+}
+
 const PAGE_ROWS: usize = 1000;
 const NEAR_END: usize = 15;
 /// Pages queued when a song of a long list is played: about 2,000 songs.
 const QUEUE_PAGES: usize = 20;
 
-fn tracks_of(rows: Vec<ListRow>) -> Vec<Track> {
-    rows.into_iter()
+fn tracks_of(rows: &[ListRow]) -> Vec<Track> {
+    rows.iter()
         .filter_map(|r| match r {
-            ListRow::Track(t) => Some(t),
+            ListRow::Track(t) => Some(t.clone()),
             ListRow::Collection(_) => None,
         })
         .collect()
@@ -4358,7 +4396,7 @@ fn next_page(
 /// Adds a further page to the list that asked for it. `None` if that list is gone, `false` if
 /// the page failed.
 fn apply_more(
-    lists: &mut [Vec<ListRow>; 8],
+    lists: &mut [Rows; 8],
     paging: &mut [Paging; 8],
     sub_view: &mut Option<SubView>,
     id: u64,
@@ -4378,7 +4416,7 @@ fn apply_more(
     };
     let mut known: HashSet<String> = rows.iter().map(key).collect();
     let before = rows.len();
-    rows.extend(page.into_iter().filter(|r| known.insert(key(r))));
+    Arc::make_mut(rows).extend(page.into_iter().filter(|r| known.insert(key(r))));
     // A page without anything new would otherwise be asked for again and again.
     paging.next = next.filter(|_| rows.len() > before);
     Some(true)
