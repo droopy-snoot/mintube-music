@@ -2,7 +2,7 @@
 //! then left alone, so the radio sleeps for the rest of the track and replays cost no data at all.
 
 use std::fs::{self, File};
-use std::io::Read;
+use std::io::{Read, Write};
 use std::os::unix::fs::FileExt;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -10,6 +10,7 @@ use std::sync::{Arc, Condvar, LazyLock, Mutex, MutexGuard};
 use std::thread;
 use std::time::{Duration, SystemTime};
 
+use crate::http::Client;
 use crate::innertube::{self, ListRow, ResolverCache, Track};
 use crate::player::Saved;
 use crate::{post, Ev};
@@ -126,6 +127,8 @@ struct State {
     total: Option<u64>,
     done: bool,
     failed: bool,
+    /// The finished file is not the one being read so far: YouTube refused the rest of that one.
+    replaced: bool,
 }
 
 pub struct Fetch {
@@ -192,6 +195,10 @@ impl Fetch {
         lock(&self.state).done
     }
 
+    pub fn is_replaced(&self) -> bool {
+        lock(&self.state).replaced
+    }
+
     pub fn size(&self) -> i64 {
         lock(&self.state).total.map_or(-1, |t| t as i64)
     }
@@ -226,22 +233,62 @@ impl Fetch {
         // Unique per attempt: a cancelled fetch may still be winding down on the same song.
         let unique = self as *const _ as usize;
         let part = dir.join(format!("{}.{unique:x}.part", self.id));
-        let result = self.download(&part).and_then(|()| {
-            commit(&part, &dir.join(format!("{}.m4a", self.id))).map_err(|e| e.to_string())
+        let whole = dir.join(format!("{}.{unique:x}.whole.part", self.id));
+        let result = self.download(&part, &whole).and_then(|()| {
+            let from = if self.is_replaced() { &whole } else { &part };
+            // Always `.m4a`, although segments are bare AAC: the player looks at the content.
+            commit(from, &dir.join(format!("{}.m4a", self.id))).map_err(|e| e.to_string())
         });
-        if result.is_err() {
-            let _ = fs::remove_file(&part);
-        }
+        let _ = fs::remove_file(&part);
+        let _ = fs::remove_file(&whole);
         result
     }
 
-    fn download(&self, part: &Path) -> Result<(), String> {
+    /// The same song in small pieces, which YouTube serves even when it refuses the direct file.
+    fn download_segments(&self, agent: &Client, path: &Path) -> Result<(), String> {
+        const MAX_SEGMENT: u64 = 8 * 1024 * 1024;
+        let cookie = innertube::load_cookie_header();
+        let visitor = visitor(cookie.as_deref());
+        let entry = innertube::resolve_segmented(agent, visitor.as_deref(), &self.id, cookie.as_deref())?;
+        let list = entry.hls_url.as_deref().unwrap_or_default();
+        let mut file = File::create(path).map_err(|e| e.to_string())?;
+        let mut data = Vec::new();
+        for segment in innertube::fetch_hls_segments(agent, list, &entry.user_agent)? {
+            let mut tries = 0;
+            loop {
+                if self.cancelled.load(Ordering::Relaxed) {
+                    return Err("cancelled".into());
+                }
+                data.clear();
+                let got = agent.get(&segment.url).set("User-Agent", &entry.user_agent).call().and_then(|r| {
+                    if r.status() != 200 {
+                        return Err(format!("segment HTTP {}", r.status()));
+                    }
+                    r.into_reader().take(MAX_SEGMENT).read_to_end(&mut data).map_err(|e| e.to_string())
+                });
+                match got {
+                    Ok(n) if n > 0 => break,
+                    _ if tries < 4 => {
+                        tries += 1;
+                        thread::sleep(Duration::from_millis(250 << tries));
+                    }
+                    Ok(_) => return Err("empty segment".into()),
+                    Err(e) => return Err(e),
+                }
+            }
+            file.write_all(innertube::strip_id3v2(&data)).map_err(|e| e.to_string())?;
+        }
+        Ok(())
+    }
+
+    fn download(&self, part: &Path, whole: &Path) -> Result<(), String> {
         let file = File::options().read(true).write(true).create(true).truncate(true).open(part);
         let file = Arc::new(file.map_err(|e| e.to_string())?);
         lock(&self.state).file = Some(file.clone());
         let agent = innertube::make_agent();
         let (mut have, mut total, mut tries, mut announced) = (0u64, None::<u64>, 0u32, false);
         let mut buf = vec![0u8; 64 * 1024];
+        let (mut refused, mut segments_tried) = (false, false);
         while total.is_none_or(|t| have < t) {
             if self.cancelled.load(Ordering::Relaxed) {
                 return Err("cancelled".into());
@@ -268,6 +315,7 @@ impl Fetch {
                 if resp.status() != 206 {
                     // Expired or rejected link: drop it so the next attempt resolves a fresh one.
                     lock(&RESOLVER).urls.remove(&self.id);
+                    refused = resp.status() == 403 && (have > 0 || tries > 0);
                     return Err(format!("HTTP {}", resp.status()));
                 }
                 if total.is_none() {
@@ -296,6 +344,18 @@ impl Fetch {
                     }
                 }
             })();
+            if refused && !segments_tried {
+                // Once refused partway, fresh links are usually refused at the same byte.
+                segments_tried = true;
+                match self.download_segments(&agent, whole) {
+                    Ok(()) => {
+                        crate::jni::log(&format!("fetch {}: refused at {have}, used segments", self.id));
+                        lock(&self.state).replaced = true;
+                        return Ok(());
+                    }
+                    Err(e) => crate::jni::log(&format!("fetch {}: segments: {e}", self.id)),
+                }
+            }
             if have > before {
                 tries = 0;
             } else {

@@ -50,7 +50,7 @@ fn main() {
             for t in &tracks {
                 let mut hit = false;
                 for profile in CLIENTS {
-                    let res = probe_client(&agent, *profile, &t.id, cache.visitor_data.as_deref(), cookie.as_deref(), true);
+                    let res = probe_client(&agent, *profile, &t.id, cache.visitor_data.as_deref(), cookie.as_deref(), true, true);
                     println!(
                         "  {} | {:<11} | status={:<14} | api={:>4}ms | itag={:<3} | url={} http={} bytes={} range={:>4}ms | {} — {}",
                         t.id,

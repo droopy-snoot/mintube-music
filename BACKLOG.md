@@ -13,7 +13,7 @@ Size: **S** an hour or so · **M** a session · **L** several sessions. Order in
 - [x] **Restore the queue** after the system kills the app: song, position, shuffle and repeat. (S)
 - [ ] **Test matrix:** Android 8, 10, 13 and 17; Bluetooth headset; a phone call during playback; headphones unplugged. (M)
 - [ ] **One-hour battery run** on a real phone, compared with the official app. Publish the numbers, whatever they are. (S)
-- [ ] **Segmented (HLS) fallback** when YouTube refuses the direct file after the first megabyte, as already seen on desktop. (M)
+- [x] **Segmented (HLS) fallback** when YouTube refuses the direct file after the first megabyte, as already seen on desktop. (M)
 
 ## Next
 
