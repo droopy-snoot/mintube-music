@@ -129,6 +129,16 @@ jobs:
               rows || "| _(none)_ | - | - | - | - | - | - | - | - |",
             ].join("\n");
 
+            const clients = report.clients || [];
+            const metadataOk = Boolean(report.live_visitor_data)
+              && Boolean(report.search_ok)
+              && Boolean(report.suggestions_ok)
+              && Boolean(report.radio_ok);
+            const coreClients = clients.filter((c) => c.key !== "tv_embedded");
+            const onlyDatacenterBlock = coreClients.length > 0 && coreClients.every((c) =>
+              c.status === "UNPLAYABLE" || c.status === "LOGIN_REQUIRED"
+            );
+
             if (report.healthy) {
               if (report.version_drifted) {
                 core.warning(
@@ -152,8 +162,21 @@ jobs:
               return;
             }
 
-            const title = "YouTube canary: stream/search probe failed";
-            const body = `Automated check detected an InnerTube failure. Update \`clients.json\` (or investigate code changes) if this persists.\n\n${summary}`;
+            // GitHub Actions runs on Azure datacenter IPs where YouTube frequently returns
+            // UNPLAYABLE / LOGIN_REQUIRED on /youtubei/v1/player even when residential playback works.
+            // Keep warning visibly without spamming a false outage issue unless metadata/API fails
+            // or WEB_REMIX clientVersion drifts.
+            if (metadataOk && onlyDatacenterBlock && !report.version_drifted) {
+              core.warning(
+                "Player endpoints returned UNPLAYABLE/LOGIN_REQUIRED from runner IP while visitorData, search, suggestions, radio, and pinned WEB_REMIX version all passed. Treating as datacenter IP restriction (run `mintube-core doctor` locally to verify full stream playback)."
+              );
+              return;
+            }
+
+            const title = report.version_drifted && metadataOk && onlyDatacenterBlock
+              ? `YouTube canary: WEB_REMIX clientVersion drifted (${report.live_web_remix_version})`
+              : "YouTube canary: stream/search probe failed";
+            const body = `Automated check detected an InnerTube issue. Update \`clients.json\` (or investigate code changes) if this persists.\n\n${summary}`;
             if (openIssue) {
               await github.rest.issues.update({
                 owner,
