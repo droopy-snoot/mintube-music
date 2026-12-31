@@ -6,6 +6,7 @@ mod http;
 mod i18n;
 mod img;
 mod innertube;
+mod profiles;
 mod sixel;
 mod tui;
 
@@ -353,8 +354,75 @@ fn main() {
             );
             print_auth_status(&status);
         }
+        Some("doctor") => {
+            let json_out = args.iter().any(|a| a == "--json");
+            let track_id = args
+                .windows(2)
+                .find(|w| w[0] == "--track")
+                .map(|w| w[1].as_str())
+                .unwrap_or("qe8Q7mjxjig");
+            let agent = make_agent();
+            let cookie = load_cookie_header();
+            let report = innertube::run_doctor(&agent, cookie.as_deref(), track_id);
+            if json_out {
+                println!(
+                    "{}",
+                    serde_json::to_string_pretty(&report).unwrap_or_else(|_| "{}".to_owned())
+                );
+            } else {
+                println!("track_id={} healthy={}", report.track_id, report.healthy);
+                println!(
+                    "visitor_data={} web_remix_pinned={} web_remix_live={} drifted={}",
+                    report.live_visitor_data,
+                    report.pinned_web_remix_version,
+                    report.live_web_remix_version.as_deref().unwrap_or("none"),
+                    report.version_drifted
+                );
+                println!(
+                    "search_ok={} suggestions_ok={} radio_ok={}",
+                    report.search_ok, report.suggestions_ok, report.radio_ok
+                );
+                for c in &report.clients {
+                    println!(
+                        "  {:12} ver={:16} status={:14} api={:4}ms itag={:3} hls={} last_seg_http={} direct_1.5MB_http={} full_ok={}",
+                        c.key,
+                        c.version,
+                        c.status,
+                        c.api_ms,
+                        c.itag,
+                        c.hls_available,
+                        c.hls_last_seg_http,
+                        c.direct_over_1_5mb_http,
+                        c.playable_full
+                    );
+                }
+            }
+            if !report.healthy {
+                std::process::exit(1);
+            }
+        }
+        Some("heal") | Some("update-profiles") => {
+            let agent = make_agent();
+            let cookie = load_cookie_header();
+            let mut cache = load_cache();
+            let meta_ok = innertube::refresh_session_metadata(&agent, &mut cache, cookie.as_deref(), false);
+            println!(
+                "metadata_refreshed={} web_remix_live={}",
+                meta_ok,
+                cache.web_remix_version.as_deref().unwrap_or("none")
+            );
+            match profiles::fetch_and_save_remote_clients(&agent) {
+                Ok((count, path)) => {
+                    println!("Updated {count} client profiles -> {}", path.display());
+                }
+                Err(e) => {
+                    eprintln!("mintube-core: {e}");
+                    std::process::exit(1);
+                }
+            }
+        }
         _ => {
-            eprintln!("usage: mintube-core [tui | bench [query] | resolve <id> | play <id> | login [--manual] | logout | refresh | auth-status | accounts | switch-account <index|page_id|default>]");
+            eprintln!("usage: mintube-core [tui | bench [query] | resolve <id> | play <id> | doctor [--json] [--track <id>] | heal | login [--manual] | logout | refresh | auth-status | accounts | switch-account <index|page_id|default>]");
             std::process::exit(1);
         }
     }
