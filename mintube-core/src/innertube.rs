@@ -16,6 +16,8 @@ const PLAYER_URL_YTM: &str = "https://music.youtube.com/youtubei/v1/player?prett
 const SEARCH_URL_YTM: &str = "https://music.youtube.com/youtubei/v1/search?prettyPrint=false";
 const BROWSE_URL_YTM: &str = "https://music.youtube.com/youtubei/v1/browse?prettyPrint=false";
 const SUGGEST_URL_YTM: &str = "https://music.youtube.com/youtubei/v1/music/get_search_suggestions?prettyPrint=false";
+const LIKE_URL_YTM: &str = "https://music.youtube.com/youtubei/v1/like/like?prettyPrint=false";
+const UNLIKE_URL_YTM: &str = "https://music.youtube.com/youtubei/v1/like/removelike?prettyPrint=false";
 const NEXT_URL_YTM: &str = "https://music.youtube.com/youtubei/v1/next?prettyPrint=false";
 const PROBE_BYTES: usize = 16 * 1024;
 const URL_SAFETY_MARGIN_SECS: i64 = 300;
@@ -1412,6 +1414,55 @@ pub fn fetch_radio(
     Ok(out)
 }
 
+/// Whether the signed-in user likes this song.
+#[cfg_attr(not(target_os = "android"), allow(dead_code))]
+pub fn fetch_liked(
+    agent: &crate::http::Client,
+    video_id: &str,
+    visitor_data: Option<&str>,
+    cookie: Option<&str>,
+) -> Result<bool, String> {
+    let body = json!({
+        "videoId": video_id,
+        "isAudioOnly": true,
+        "context": build_client_json(CLIENTS[3], visitor_data),
+    });
+    let json = post_ytm_json(agent, NEXT_URL_YTM, body, cookie)?;
+    find_liked(&json, video_id).ok_or_else(|| "no like state".to_owned())
+}
+
+fn find_liked(v: &Value, video_id: &str) -> Option<bool> {
+    match v {
+        Value::Object(map) => {
+            if let Some(b) = map.get("likeButtonRenderer") {
+                if b.pointer("/target/videoId").and_then(Value::as_str) == Some(video_id) {
+                    return b.get("likeStatus").and_then(Value::as_str).map(|s| s == "LIKE");
+                }
+            }
+            map.values().find_map(|c| find_liked(c, video_id))
+        }
+        Value::Array(items) => items.iter().find_map(|c| find_liked(c, video_id)),
+        _ => None,
+    }
+}
+
+/// Like a song, or take the like back.
+#[cfg_attr(not(target_os = "android"), allow(dead_code))]
+pub fn set_liked(
+    agent: &crate::http::Client,
+    video_id: &str,
+    liked: bool,
+    visitor_data: Option<&str>,
+    cookie: &str,
+) -> Result<(), String> {
+    let body = json!({
+        "target": { "videoId": video_id },
+        "context": build_client_json(CLIENTS[3], visitor_data),
+    });
+    let url = if liked { LIKE_URL_YTM } else { UNLIKE_URL_YTM };
+    post_ytm_json(agent, url, body, Some(cookie)).map(|_| ())
+}
+
 fn collect_radio(v: &Value, out: &mut Vec<Track>) {
     match v {
         Value::Object(map) => {
@@ -1994,6 +2045,16 @@ fn collect_rows(v: &Value, out: &mut Vec<ListRow>, limit: usize, prefer_collecti
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn reads_the_like_state_of_the_right_song() {
+        let button = |id: &str, s: &str| json!({"likeButtonRenderer": {"target": {"videoId": id}, "likeStatus": s}});
+        let v = json!({"actions": [button("other", "LIKE"), button("this", "INDIFFERENT")]});
+        assert_eq!(find_liked(&v, "this"), Some(false));
+        assert_eq!(find_liked(&v, "other"), Some(true));
+        assert_eq!(find_liked(&button("this", "DISLIKE"), "this"), Some(false));
+        assert_eq!(find_liked(&v, "missing"), None);
+    }
 
     #[test]
     fn follows_the_list_and_not_its_suggestions() {

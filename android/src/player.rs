@@ -16,7 +16,7 @@ use crate::innertube::{now_unix_i64, Track};
 use crate::jni::{Env, Global, Obj};
 use crate::r::{drawable, string};
 use crate::ui::clock;
-use crate::{art, cancel, context, later, text, toast, Timer};
+use crate::{art, cancel, context, later, like, text, toast, Timer};
 
 const IDLE_MS: i64 = 10 * 60 * 1000;
 const NOTIFICATION: i32 = 1;
@@ -32,6 +32,8 @@ pub enum Cmd {
     Next,
     Prev,
     Seek(i64),
+    /// Like the current song, or take it back.
+    Like,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -419,6 +421,12 @@ impl Player {
                 }
             }
             Cmd::Seek(ms) => self.seek(env, ms),
+            Cmd::Like => {
+                if let (Some(t), Some(_)) = (self.track(), like_button(self)) {
+                    like::toggle(&t.id);
+                    self.dirty = true;
+                }
+            }
         }
     }
 
@@ -797,6 +805,16 @@ impl Player {
             pos,
             if state == 3 { 1.0f32 } else { 0.0 }
         );
+        if let Some((icon, label)) = like_button(self) {
+            call!(
+                env,
+                b,
+                "android/media/session/PlaybackState$Builder.addCustomAction(Ljava/lang/String;Ljava/lang/String;I)Landroid/media/session/PlaybackState$Builder;",
+                env.str("like"),
+                env.str(&text(env, label)),
+                icon
+            );
+        }
         let st = call!(env, b, "android/media/session/PlaybackState$Builder.build()Landroid/media/session/PlaybackState;");
         call!(
             env,
@@ -922,8 +940,11 @@ impl Player {
         } else {
             (drawable::IC_PLAY, string::PLAY, "toggle")
         };
+        let like = like_button(self).map(|(icon, label)| (icon, label, "like"));
         for (icon, label, action) in
             [(drawable::IC_PREV, string::PREVIOUS, "prev"), toggle, (drawable::IC_NEXT, string::NEXT, "next")]
+                .into_iter()
+                .chain(like)
         {
             let pi = call_static!(
                 env,
@@ -1040,6 +1061,17 @@ pub fn system_service(env: Env, name: &str) -> Obj {
 
 fn audio_manager(env: Env) -> Obj {
     system_service(env, "audio")
+}
+
+/// Icon and label of the like button outside the app. Needs an account.
+fn like_button(p: &Player) -> Option<(i32, i32)> {
+    let id = &p.track()?.id;
+    crate::innertube::load_cookie_header()?;
+    Some(if like::get(id) == Some(true) {
+        (drawable::IC_LIKED, string::UNLIKE)
+    } else {
+        (drawable::IC_LIKE, string::LIKE)
+    })
 }
 
 fn service_intent(env: Env, action: Option<&str>) -> Obj {
