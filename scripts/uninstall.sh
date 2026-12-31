@@ -20,6 +20,9 @@ if [[ ! -L "${DATA_DIR}" ]]; then
 fi
 [[ ! -L "${HOME}/.local/share/icons/hicolor/256x256/apps/mintube-music.png" ]] && rm -f "${HOME}/.local/share/icons/hicolor/256x256/apps/mintube-music.png"
 [[ ! -L "${HOME}/.local/share/applications/mintube-music.desktop" ]] && rm -f "${HOME}/.local/share/applications/mintube-music.desktop"
+[[ ! -L "${HOME}/.local/share/konsole/MinTubeMusic.profile" ]] && rm -f "${HOME}/.local/share/konsole/MinTubeMusic.profile"
+[[ ! -L "${HOME}/.local/share/konsole/MinTubeMusic.colorscheme" ]] && rm -f "${HOME}/.local/share/konsole/MinTubeMusic.colorscheme"
+[[ ! -L "${HOME}/.local/share/color-schemes/MinTubeMusic.colors" ]] && rm -f "${HOME}/.local/share/color-schemes/MinTubeMusic.colors"
 
 command -v update-desktop-database >/dev/null 2>&1 && update-desktop-database "${HOME}/.local/share/applications" >/dev/null 2>&1 || true
 
