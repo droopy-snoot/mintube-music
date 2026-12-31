@@ -134,7 +134,14 @@ impl Terminal {
                 ]);
             }
             Self::Konsole => {
-                a.extend(["--frameless".into(), "-e".into(), ytm_bin.into()]);
+                a.extend([
+                    "--nofork".into(),
+                    "--hide-menubar".into(),
+                    "--hide-tabbar".into(),
+                    "--hide-toolbars".into(),
+                    "-e".into(),
+                    ytm_bin.into(),
+                ]);
             }
             Self::Xterm => {
                 a.extend([
@@ -401,6 +408,18 @@ mod tests {
             assert_eq!(args.last().map(String::as_str), Some("/usr/local/bin/mintube-core"));
             assert!(args.iter().any(|a| a.contains("mintube-music")));
         }
+    }
+
+    #[test]
+    fn konsole_args_use_valid_chrome_hiding_flags() {
+        let args = Terminal::Konsole.build_args("/usr/local/bin/mintube-core");
+        assert!(!args.iter().any(|a| a == "--frameless"));
+        assert!(args.contains(&"--nofork".to_owned()));
+        assert!(args.contains(&"--hide-menubar".to_owned()));
+        assert!(args.contains(&"--hide-tabbar".to_owned()));
+        assert!(args.contains(&"--hide-toolbars".to_owned()));
+        assert_eq!(args.get(args.len() - 2).map(String::as_str), Some("-e"));
+        assert_eq!(args.last().map(String::as_str), Some("/usr/local/bin/mintube-core"));
     }
 
     #[test]

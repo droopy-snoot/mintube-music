@@ -50,7 +50,7 @@ pub enum Ev {
     Typed(String),
     /// Results for a search: its sequence number, whether they are suggestions, and the rows.
     Found(u64, bool, Result<Vec<ListRow>, String>),
-    Profiles(Result<Vec<auth::Profile>, String>),
+    Profiles(Result<Vec<auth::AccountProfile>, String>),
     SeekDrag(i32),
     SeekDone(i32),
     Page(String),

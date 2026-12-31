@@ -5,7 +5,7 @@ use std::collections::HashMap;
 use std::sync::Mutex;
 use std::thread;
 
-use crate::auth::{self, AuthStatus, Profile};
+use crate::auth::{self, AccountProfile, AuthStatus, SelectedProfile};
 use crate::fetch::{self, lock};
 use crate::innertube::{self, ListRow, LyricsData, Track, CLIENTS};
 use crate::jni::{Env, Global, Obj};
@@ -239,7 +239,7 @@ pub struct Ui {
     /// Newest suggestions on screen, and whether the full results for `query` have arrived.
     suggested: u64,
     complete: bool,
-    profiles: Vec<Profile>,
+    profiles: Vec<AccountProfile>,
 }
 
 impl Ui {
@@ -814,16 +814,14 @@ impl Ui {
 
     /// Profiles of the signed-in account, the active one ticked, then sign out.
     fn account_menu(&self, env: Env) {
-        let active = auth::active_profile();
+        let active = auth::load_selected_profile();
         let mut items: Vec<(i32, String)> = Vec::new();
         for (i, p) in self.profiles.iter().enumerate() {
-            let on = match &active {
-                Some(a) => a.page_id == p.page_id && a.auth_user == p.auth_user,
-                None => p.page_id.is_none() && p.auth_user == 0,
-            };
+            let on = active.page_id == p.page_id && active.authuser == p.authuser;
             let mut label = if on { format!("✓  {}", p.name) } else { p.name.clone() };
-            if !p.handle.is_empty() {
-                label += &format!("  ·  {}", p.handle);
+            let detail = if p.handle.is_empty() { &p.byline } else { &p.handle };
+            if !detail.is_empty() {
+                label += &format!("  ·  {detail}");
             }
             items.push((menu::PROFILE + i as i32, label));
         }
@@ -831,7 +829,7 @@ impl Ui {
         self.popup_text(env, self.view(env, id::ACCOUNT), &items);
     }
 
-    fn profiles_arrived(&mut self, env: Env, result: Result<Vec<Profile>, String>) {
+    fn profiles_arrived(&mut self, env: Env, result: Result<Vec<AccountProfile>, String>) {
         match result {
             Ok(list) => self.profiles = list,
             Err(e) => {
@@ -897,7 +895,12 @@ impl Ui {
         }
         if item >= menu::PROFILE {
             let Some(profile) = self.profiles.get((item - menu::PROFILE) as usize).cloned() else { return };
-            if let Err(e) = auth::set_active_profile(&profile) {
+            let selected = SelectedProfile {
+                page_id: profile.page_id,
+                authuser: profile.authuser,
+                name: Some(profile.name.clone()),
+            };
+            if let Err(e) = auth::save_selected_profile(&selected) {
                 crate::jni::log(&format!("profile: {e}"));
                 return toast(env, &text(env, string::PROFILES_FAILED));
             }
@@ -1286,8 +1289,16 @@ fn load_profiles() {
     thread::spawn(|| {
         let result = match innertube::load_cookie_header() {
             Some(cookie) => {
+                let visitor = fetch::visitor(Some(&cookie));
                 let web = CLIENTS[3];
-                auth::fetch_profiles(&innertube::make_agent(), &cookie, web.user_agent, web.version)
+                auth::fetch_account_profiles(
+                    &innertube::make_agent(),
+                    &cookie,
+                    visitor.as_deref(),
+                    web.user_agent,
+                    web.client_id,
+                    web.version,
+                )
             }
             None => return,
         };
