@@ -28,16 +28,16 @@
 
 ## Why MinTube Music?
 
-| Metric | Electron / Web | MinTube Music `v1.2.1` | Android `v1.1.0` |
+| Metric | Electron / Web | MinTube Music `v1.3.0` | Android `v1.2.0` |
 | --- | --- | --- | --- |
-| **Binary size** | `150–300+ MB` | **`1.57 MB`** (Windows) · **`2.3 MB`** (Linux) | **`2.2 MB`** APK covering three CPU types |
+| **Binary size** | `150–300+ MB` | **`1.57 MB`** (Windows) · **`2.5 MB`** (Linux) | **`2.4 MB`** APK covering three CPU types |
 | **Memory** | `250–500 MB` | **`~15 MB`** private RAM | **`~22 MB`** private RAM playing with the screen off · **`~40 MB`** on screen |
 | **Cold track resolve** | `1–5 s` (Python / `yt-dlp`) | **`479 ms`** median Linux (`423–716 ms`, HLS ADTS) · **`287 ms`** Windows | **`693 ms`** median (`632–1175 ms`) |
 | **External runtimes** | Chromium / Python / Node | **None** — uses OS-native APIs directly | **None** — system media player, codecs, and TLS; no Java or Kotlin code |
 | **Album art** | Browser GPU compositor | **Lossless Kitty Graphics** (`kitty`/`ghostty`) + **RLE Sixel** (Windows Terminal/`foot`/`wezterm`) | System image views, drawn by the phone's GPU |
 | **Audio buffer** | Unbounded growth | **Sliding HTTP `Range` window** (`512 KB` back / `1 MB` ahead) | **Whole song saved to disk in one burst**, then the network rests (`256 MB` cache) |
 
-<sub>Android figures come from an Android 15 x86-64 emulator, not a phone, using a build made shortly before `v1.1.0`. Resolve is the time to look up a song and receive its first `16 KB`, over 21 songs.</sub>
+<sub>Android figures come from an Android 15 x86-64 emulator, not a phone, using a build made shortly before `v1.1.0`; the APK and Linux sizes are from the current versions, and the other desktop figures from `v1.2.1` or earlier. Resolve is the time to look up a song and receive its first `16 KB`, over 21 songs.</sub>
 
 ---
 
@@ -85,7 +85,7 @@
 curl -fsSL https://raw.githubusercontent.com/droopy-snoot/mintube-music/main/scripts/get.sh | sh
 ```
 
-Supports `--method auto|release|source`, `--version v1.2.1`, `--dry-run`, and `--uninstall`.  
+Supports `--method auto|release|source`, `--version v1.3.0`, `--dry-run`, and `--uninstall`.  
 **Runtime libraries:** `libcurl`, `gdk-pixbuf-2.0`, `libasound2` (ALSA), `libdbus-1` (MPRIS), plus a graphics terminal (`kitty`, `ghostty`, `foot`, or `wezterm`).
 
 ### Windows (PowerShell one-liner)
@@ -95,19 +95,19 @@ irm https://raw.githubusercontent.com/droopy-snoot/mintube-music/main/scripts/ge
 ```
 
 Automatically picks **Scoop** → **WinGet** → **Chocolatey** → **SHA-256 verified GitHub Release setup `.exe`**.  
-Supports `-Method auto|winget|scoop|choco|release`, `-Version v1.2.1`, `-DryRun`, and `-Uninstall`.  
+Supports `-Method auto|winget|scoop|choco|release`, `-Version v1.3.0`, `-DryRun`, and `-Uninstall`.  
 **Requirements:** Windows 11 with [Windows Terminal](https://github.com/microsoft/terminal) (`wt.exe` 1.22+ for Sixel). Zero external runtimes needed.
 
 ### Direct Downloads & Package Managers
 
 | Platform | Method |
 | --- | --- |
-| **Windows Installer** | [`mintube-music-v1.2.1-x86_64-windows-setup.exe`](https://github.com/droopy-snoot/mintube-music/releases/latest) (per-user, no admin) |
-| **Windows Portable** | [`mintube-music-v1.2.1-x86_64-windows.zip`](https://github.com/droopy-snoot/mintube-music/releases/latest) → run `.\install.ps1` |
+| **Windows Installer** | [`mintube-music-v1.3.0-x86_64-windows-setup.exe`](https://github.com/droopy-snoot/mintube-music/releases/latest) (per-user, no admin) |
+| **Windows Portable** | [`mintube-music-v1.3.0-x86_64-windows.zip`](https://github.com/droopy-snoot/mintube-music/releases/latest) → run `.\install.ps1` |
 | **Scoop** | `scoop install https://raw.githubusercontent.com/droopy-snoot/mintube-music/main/packaging/scoop/mintube-music.json` |
 | **Chocolatey** | `choco install mintube-music` (`packaging/chocolatey/`) |
 | **WinGet** | `packaging/winget/droopy-snoot.MinTubeMusic.yaml` |
-| **Linux `.tar.gz`** | [`mintube-music-v1.2.1-x86_64-linux.tar.gz`](https://github.com/droopy-snoot/mintube-music/releases/latest) → run `./install.sh` |
+| **Linux `.tar.gz`** | [`mintube-music-v1.3.0-x86_64-linux.tar.gz`](https://github.com/droopy-snoot/mintube-music/releases/latest) → run `./install.sh` |
 
 Every release includes `SHA256SUMS.txt` for integrity verification.
 

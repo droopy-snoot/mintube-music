@@ -1,0 +1,6 @@
+* Like and unlike from the player and the notification
+* Play all and Shuffle for playlists, albums and artists
+* Long playlists load completely
+* Recent searches, easy to remove
+* Pause and skip stay quick with very long queues
+* Being offline is no longer shown as an expired session

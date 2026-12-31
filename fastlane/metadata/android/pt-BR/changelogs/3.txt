@@ -1,0 +1,6 @@
+* Curtir e descurtir no player e na notificação
+* Tocar tudo e Aleatório em playlists, álbuns e artistas
+* Playlists longas carregam por completo
+* Buscas recentes, fáceis de apagar
+* Pausar e pular continuam rápidos com filas muito longas
+* Ficar sem internet não aparece mais como sessão expirada
