@@ -1821,6 +1821,11 @@ impl App {
                             self.login_err = true;
                             self.login_msg = "Session expired. Follow steps 1–3 to sign in again.".to_owned();
                         }
+                    } else if let AuthStatus::Unknown { reason } = &status {
+                        if self.show_login {
+                            self.login_err = true;
+                            self.login_msg = format!("Could not check the session: {}", truncate_w(reason, 40));
+                        }
                     } else if self.show_login {
                         self.login_err = false;
                         self.login_msg = match &status {
@@ -1838,7 +1843,7 @@ impl App {
                             _ => "Session updated.".to_owned(),
                         };
                     }
-                    self.auth_status = status;
+                    self.auth_status = status.or(&self.auth_status);
                     self.login_busy = false;
                 }
                 BgEvent::BrowserOpened(Ok(label)) => {
@@ -1855,7 +1860,9 @@ impl App {
                     self.login_busy = false;
                     self.cookie = Some(cookie);
                     let ok = matches!(status, AuthStatus::SignedIn { .. });
-                    self.auth_status = status.clone();
+                    // Taken as signed in until YouTube says otherwise, like at start.
+                    let unchecked = AuthStatus::SignedIn { account_name: None, is_premium: false };
+                    self.auth_status = status.clone().or(&unchecked);
                     // Possibly another account.
                     self.likes.forget();
                     if ok {
@@ -1882,6 +1889,9 @@ impl App {
                         self.spawn_fetch_profiles();
                         self.load_source(Source::Home, true);
                         self.switch_source(Source::Home);
+                    } else if matches!(status, AuthStatus::Unknown { .. }) {
+                        self.login_err = true;
+                        self.login_msg = "Cookie saved, but YouTube could not be reached to check it.".to_owned();
                     } else {
                         self.login_err = true;
                         self.login_msg = "Cookie saved, but YouTube rejected it. Copy Cookie again.".to_owned();
@@ -2338,6 +2348,7 @@ fn draw_sidebar(f: &mut ratatui::Frame, area: Rect, app: &mut App) {
                 is_premium: false, ..
             } => (MINT_2, t("Signed in")),
             AuthStatus::Expired { .. } => (WARN, t("Expired")),
+            AuthStatus::Unknown { .. } => (FG_DIM, "…"),
             AuthStatus::Guest => (FG_DIM, t("Guest")),
         };
         let row_y = area.y + lines.len() as u16;
@@ -3138,6 +3149,7 @@ fn draw_login_modal(f: &mut ratatui::Frame, area: Rect, app: &mut App) {
             ),
         ),
         AuthStatus::Expired { .. } => (WARN, "● Session expired — sign in again".to_owned()),
+        AuthStatus::Unknown { .. } => (FG_SOFT, "● Session not checked".to_owned()),
         AuthStatus::Guest => (
             FG_SOFT,
             t("● Guest mode — sign in for Home, Playlists & Premium").to_owned(),
