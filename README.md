@@ -14,7 +14,7 @@
 
 <br />
 
-[Features](#features) &nbsp;·&nbsp; [Screenshots](#screenshots) &nbsp;·&nbsp; [Install](#install) &nbsp;·&nbsp; [Sign-In Guide](#-sign-in-guide-click-the-tiny--key) &nbsp;·&nbsp; [Controls](#controls) &nbsp;·&nbsp; [Build](#build-from-source) &nbsp;·&nbsp; [Security](SECURITY.md)
+[Features](#features) &nbsp;·&nbsp; [Screenshots](#screenshots) &nbsp;·&nbsp; [Install](#install) &nbsp;·&nbsp; [Sign-In Guide](#sign-in-guide) &nbsp;·&nbsp; [Controls](#controls) &nbsp;·&nbsp; [Build](#build-from-source) &nbsp;·&nbsp; [Security](SECURITY.md)
 
 <br />
 
@@ -113,16 +113,18 @@ Every release includes `SHA256SUMS.txt` for integrity verification.
 
 ---
 
-## ⚷ Sign-In Guide (Click the Tiny Key)
+<a id="sign-in-guide"></a>
+
+## Sign-In Guide (Click the Tiny `⚷` Key)
 
 Guest search works right away with no account. To unlock **Home, Playlists, Fav, Albums, followed Artists, and YouTube Premium**:
 
 1. **Click the little `⚷` key** in the bottom-left corner next to `● Guest` (or press **`K`**).
 2. Click **`[1] ↗ Browser`** — opens a clean **Private / Incognito** window at `music.youtube.com` (automatically falls back to another browser if your default fails to launch). Sign in normally.
-3. Follow the numbered mint circles below to copy your **`Cookie`** value:
+3. Press **`F12`** to open DevTools, click **`Network`**, filter by **`HTML`** (or **`Doc`** in Chrome/Edge), press **`F5`** to reload, click the **`music.youtube.com`** row (`200`), open **`Headers`** → scroll to **`Request Headers`**, and right-click **`Cookie`** → **`Copy Value`**:
 
 <div align="center">
-  <img src="assets/screenshots/f12-guide.png" alt="Annotated step-by-step F12 DevTools guide to copy the Cookie header" width="96%" />
+  <img src="assets/screenshots/f12-guide.png" alt="Real Firefox Private Window DevTools screenshot annotated with steps 1-4 to copy the Cookie header" width="96%" />
 </div>
 
 4. **Close the private window *without* signing out** (so your browser doesn't conflict with background cookie rotation).
