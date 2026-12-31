@@ -64,7 +64,8 @@ impl Tab {
 enum Page {
     Tab(Tab),
     Search(String),
-    Collection(String),
+    /// Id and title.
+    Collection(String, String),
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -115,6 +116,15 @@ fn next_page(token: &str, collections: bool) -> Listed {
     let visitor = fetch::visitor(cookie.as_deref());
     let page = BrowsePage::Next(token);
     innertube::fetch_browse_page(&agent, page, visitor.as_deref(), cookie.as_deref(), collections, PAGE_ROWS)
+}
+
+fn songs(rows: &[ListRow]) -> Vec<Track> {
+    rows.iter()
+        .filter_map(|r| match r {
+            ListRow::Track(t) => Some(t.clone()),
+            _ => None,
+        })
+        .collect()
 }
 
 /// Songs on all pages from `token` on, or as many as could be loaded.
@@ -450,7 +460,8 @@ impl Ui {
         let on = env.own("On", 0);
         let buttons = [
             id::ACCOUNT, id::STATUS, id::MINI, id::MINI_PLAY, id::MINI_NEXT, id::NOW_CLOSE, id::NOW_LIKE, id::NOW_SAVE,
-            id::NOW_LYRICS, id::NOW_QUEUE, id::NOW_ART, id::SHUFFLE, id::PREV, id::PLAY, id::NEXT, id::REPEAT,
+            id::NOW_LYRICS, id::NOW_QUEUE, id::NOW_ART, id::HEAD_SHUFFLE, id::HEAD_PLAY,
+            id::SHUFFLE, id::PREV, id::PLAY, id::NEXT, id::REPEAT,
         ];
         for id in buttons.into_iter().chain(TABS.map(|t| t.0)) {
             let v = self.view(env, id);
@@ -685,7 +696,7 @@ impl Ui {
                 self.rows = fetch::offline_tracks().into_iter().map(ListRow::Track).collect();
                 return self.render_rows(env);
             }
-            Page::Tab(Tab::Home) | Page::Collection(_) | Page::Search(_) => {}
+            Page::Tab(Tab::Home) | Page::Collection(..) | Page::Search(_) => {}
             Page::Tab(_) if !signed_in => return self.status(env, string::SIGN_IN_HINT),
             Page::Tab(_) => {}
         }
@@ -697,7 +708,7 @@ impl Ui {
             let visitor = visitor.as_deref();
             let result = match page {
                 Page::Search(_) => return, // Handled by `fetch_search`.
-                Page::Collection(id) => {
+                Page::Collection(id, _) => {
                     innertube::fetch_browse_page(&agent, BrowsePage::First(&id), visitor, cookie, false, PAGE_ROWS)
                 }
                 Page::Tab(t) => {
@@ -839,6 +850,17 @@ impl Ui {
         } else {
             show(env, self.view(env, id::STATUS), false);
         }
+        let title = match &self.page {
+            Some(Page::Collection(_, title)) => Some(title),
+            _ => None,
+        };
+        show(env, self.view(env, id::HEAD), title.is_some());
+        if let Some(title) = title {
+            set_text(env, self.view(env, id::HEAD_TITLE), title);
+            let songs = self.rows.iter().any(|r| matches!(r, ListRow::Track(_)));
+            show(env, self.view(env, id::HEAD_SHUFFLE), songs);
+            show(env, self.view(env, id::HEAD_PLAY), songs);
+        }
         let root = self.stack.first().map(|s| &s.0).or(self.page.as_ref());
         for (view, tab) in TABS {
             let on = root == Some(&Page::Tab(tab));
@@ -864,7 +886,7 @@ impl Ui {
                 let at = call!(env, list, "android/widget/AdapterView.getFirstVisiblePosition()I").int();
                 let rows = std::mem::take(&mut self.rows);
                 self.stack.push((self.page.clone().unwrap(), rows, self.next.take(), at));
-                self.open(env, Page::Collection(c.browse_id), false);
+                self.open(env, Page::Collection(c.browse_id, c.title), false);
             }
             Some(ListRow::Track(t)) => {
                 self.hide_keyboard(env);
@@ -882,22 +904,19 @@ impl Ui {
                         }
                     });
                 } else {
-                    let tracks = |rows: &[ListRow]| -> Vec<Track> {
-                        rows.iter()
-                            .filter_map(|r| match r {
-                                ListRow::Track(t) => Some(t.clone()),
-                                _ => None,
-                            })
-                            .collect()
-                    };
-                    p.play_list(env, tracks(&self.rows), tracks(&self.rows[..pos]).len());
-                    if let Some(token) = self.next.clone() {
-                        let list = p.list;
-                        thread::spawn(move || post(Ev::Rest(list, rest(token))));
-                    }
+                    self.play_page(env, songs(&self.rows[..pos]).len(), p);
                 }
             }
             None => {}
+        }
+    }
+
+    /// Play the songs of this page and of those not loaded yet.
+    fn play_page(&self, env: Env, at: usize, p: &mut Player) {
+        p.play_list(env, songs(&self.rows), at);
+        if let Some(token) = self.next.clone() {
+            let list = p.list;
+            thread::spawn(move || post(Ev::Rest(list, rest(token))));
         }
     }
 
@@ -959,6 +978,16 @@ impl Ui {
             id::MINI_NEXT | id::NEXT => p.command(env, Cmd::Next),
             id::PREV => p.command(env, Cmd::Prev),
             id::SHUFFLE => p.toggle_shuffle(env),
+            id::HEAD_PLAY | id::HEAD_SHUFFLE => {
+                let n = songs(&self.rows).len();
+                if n > 0 {
+                    let shuffle = view == id::HEAD_SHUFFLE;
+                    self.play_page(env, if shuffle { crate::player::random(n) } else { 0 }, p);
+                    if shuffle {
+                        p.toggle_shuffle(env);
+                    }
+                }
+            }
             id::REPEAT => p.cycle_repeat(env),
             id::NOW_LYRICS => self.toggle_panel(env, Panel::Lyrics, p),
             id::NOW_QUEUE => self.toggle_panel(env, Panel::Queue, p),
