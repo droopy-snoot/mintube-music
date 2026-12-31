@@ -13,6 +13,9 @@ use std::path::{Path, PathBuf};
 use std::process::Command;
 
 const MIN_SDK: &str = "26";
+/// Used when installed, so that every machine produces the same bytes; otherwise the newest.
+const BUILD_TOOLS: &str = "35.0.0";
+const PLATFORM: &str = "android-35";
 const ABIS: &[(&str, &str, &str)] = &[
     ("arm64-v8a", "aarch64-linux-android", "aarch64-linux-android"),
     ("armeabi-v7a", "armv7-linux-androideabi", "armv7a-linux-androideabi"),
@@ -43,6 +46,11 @@ fn newest(dir: PathBuf) -> Res<PathBuf> {
         .filter(|p| p.is_dir())
         .max_by_key(key)
         .ok_or_else(|| format!("nothing installed in {}", dir.display()))
+}
+
+fn pinned(dir: PathBuf, version: &str) -> Res<PathBuf> {
+    let p = dir.join(version);
+    if p.is_dir() { Ok(p) } else { newest(dir) }
 }
 
 /// Turn aapt2's `pkg:type/name = 0x7f…` listing into Rust modules, so resource ids are checked at
@@ -109,8 +117,8 @@ fn build() -> Res<()> {
         Some(p) => p,
         None => newest(sdk.join("ndk"))?,
     };
-    let tools = newest(sdk.join("build-tools"))?;
-    let platform = newest(sdk.join("platforms"))?.join("android.jar");
+    let tools = pinned(sdk.join("build-tools"), BUILD_TOOLS)?;
+    let platform = pinned(sdk.join("platforms"), PLATFORM)?.join("android.jar");
 
     // 1. Resources and manifest.
     let (compiled, linked, ids) = (work.join("res.zip"), work.join("linked"), work.join("ids.txt"));

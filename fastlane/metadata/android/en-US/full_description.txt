@@ -6,16 +6,19 @@ MinTube Music plays YouTube Music in an app of about 2 MB, written entirely in R
 * No polling, no background jobs, pure black interface
 
 <b>Features</b>
-* Search and Home without an account
-* Optional sign-in for liked songs, playlists, albums and artists
+* Search and Home without an account, with results as you type
+* Optional sign-in for liked songs, playlists, albums and artists, with profile switching
 * Gapless playback and automatic song radio
 * Synced lyrics; tap a line to jump to it
 * Save songs for offline listening
+* Picks up where you left off: queue, song and position
 * Queue, shuffle, repeat, lock screen, headset and Bluetooth controls
 
 <b>Private</b>
 * No ads, analytics or trackers
 * No permissions beyond network access and background playback
 * Talks only to YouTube/Google and, for lyrics, lrclib.net
+
+Signing in needs an up-to-date Android System WebView.
 
 Not affiliated with YouTube or Google.
