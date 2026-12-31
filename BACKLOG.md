@@ -53,7 +53,7 @@ What the Android app does and the desktop app does not yet, checked against `mai
 - [x] **Gapless playback.** Prefetches the next queued HLS track straight into the 256 MB disk cache before the current track ends.
 - [x] **Replay from disk.** 256 MB LRU audio cache under `<cache_dir>/audio-cache/` (#15).
 - [x] **Remove one song from the queue** with `x` or `Delete` (#14).
-- [ ] **Portuguese interface.** (M)
+- [x] **Portuguese interface.** Auto-detects `MINTUBE_LANG` / `LC_ALL` / `LC_MESSAGES` / `LANG` (`pt*`) via `mintube-core/src/i18n.rs`.
 
 ## Engineering
 

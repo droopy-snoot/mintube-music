@@ -3,6 +3,7 @@ mod auth;
 mod bar;
 mod browser_login;
 mod http;
+mod i18n;
 mod img;
 mod innertube;
 mod sixel;
