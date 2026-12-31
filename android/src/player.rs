@@ -7,11 +7,14 @@
 
 use std::sync::{Arc, Mutex};
 
+use serde::{Deserialize, Serialize};
+
 use crate::classes::PACKAGE;
 use crate::fetch::{self, Fetch};
 use crate::innertube::{now_unix_i64, Track};
 use crate::jni::{Env, Global, Obj};
 use crate::r::{drawable, string};
+use crate::ui::clock;
 use crate::{art, cancel, context, later, text, toast, Timer};
 
 const IDLE_MS: i64 = 10 * 60 * 1000;
@@ -30,11 +33,21 @@ pub enum Cmd {
     Seek(i64),
 }
 
-#[derive(Clone, Copy, PartialEq, Eq)]
+#[derive(Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub enum Repeat {
     Off,
     All,
     One,
+}
+
+/// What is needed to continue after the system closed the app.
+#[derive(Serialize, Deserialize)]
+pub struct Saved {
+    queue: Vec<Track>,
+    original: Option<Vec<Track>>,
+    pos: usize,
+    at: i64,
+    repeat: Repeat,
 }
 
 /// Keeps the CPU up, with a hard timeout, only while a song is being fetched or started.
@@ -89,6 +102,16 @@ struct Deck {
     prepared: bool,
     /// The download died; only the part already on disk can play.
     broken: bool,
+    /// Reading a file that is still being downloaded.
+    partial: bool,
+    /// The complete file being prepared, to take over from a partial one that was refused.
+    whole: Option<Box<Deck>>,
+}
+
+impl Deck {
+    fn new(pos: usize, fetch: Arc<Fetch>, serial: i32) -> Deck {
+        Deck { pos, fetch, serial, mp: None, prepared: false, broken: false, partial: false, whole: None }
+    }
 }
 
 impl Drop for Deck {
@@ -180,6 +203,42 @@ impl Player {
         }
         let listed = self.track().map_or("", |t| &t.duration);
         listed.split(':').try_fold(0i64, |acc, p| Some(acc * 60 + p.parse::<i64>().ok()?)).unwrap_or(0) * 1000
+    }
+
+    // ---- Surviving the process ----
+
+    /// Remember the queue and position. Called on real changes and when the app is left, so a
+    /// song playing with the screen off costs one small write.
+    pub fn save(&mut self, env: Env) {
+        if self.queue.is_empty() {
+            return;
+        }
+        let (at, dur) = (self.position(env), self.duration(env));
+        let track = &mut self.queue[self.pos];
+        if track.duration.is_empty() && dur > 0 {
+            track.duration = clock(dur); // Suggestions come without one.
+        }
+        fetch::save_queue(&Saved {
+            queue: self.queue.clone(),
+            original: self.original.clone(),
+            pos: self.pos,
+            at,
+            repeat: self.repeat,
+        });
+    }
+
+    /// Bring back the last queue, paused. Nothing is fetched until the user presses play.
+    pub fn restore(&mut self) {
+        if !self.queue.is_empty() {
+            return;
+        }
+        let Some(s) = fetch::load_queue().filter(|s| s.pos < s.queue.len()) else { return };
+        self.queue = s.queue;
+        self.original = s.original;
+        self.pos = s.pos;
+        self.resume_at = s.at.max(0);
+        self.repeat = s.repeat;
+        self.dirty = true;
     }
 
     // ---- Queue ----
@@ -323,14 +382,7 @@ impl Player {
         self.pos = at;
         self.resume_at = 0;
         self.serial += 1;
-        self.cur = Some(Deck {
-            pos: at,
-            fetch: Fetch::start(&id),
-            serial: self.serial,
-            mp: None,
-            prepared: false,
-            broken: false,
-        });
+        self.cur = Some(Deck::new(at, Fetch::start(&id), self.serial));
         self.want = self.gain_focus(env);
         self.watch_noisy(env, self.want);
         cancel(Timer::Idle);
@@ -447,14 +499,7 @@ impl Player {
         }
         let Some(pos) = self.after(false) else { return };
         self.serial += 1;
-        self.next = Some(Deck {
-            pos,
-            fetch: Fetch::start(&self.queue[pos].id),
-            serial: self.serial,
-            mp: None,
-            prepared: false,
-            broken: false,
-        });
+        self.next = Some(Deck::new(pos, Fetch::start(&self.queue[pos].id), self.serial));
     }
 
     pub fn on_playable(&mut self, env: Env, id: &str) {
@@ -464,6 +509,14 @@ impl Player {
     }
 
     pub fn on_fetched(&mut self, env: Env, id: &str) {
+        if let Some(d) = self.cur.as_mut().filter(|d| d.fetch.id == id) {
+            if d.partial && d.whole.is_none() && d.fetch.is_replaced() {
+                self.serial += 1;
+                let mut whole = Deck::new(d.pos, Fetch::start(id), self.serial);
+                open(env, &mut whole);
+                d.whole = Some(Box::new(whole));
+            }
+        }
         if let Some(d) = self.next.as_mut().filter(|d| d.fetch.id == id && d.fetch.is_done()) {
             open(env, d);
         }
@@ -483,6 +536,11 @@ impl Player {
     }
 
     pub fn on_prepared(&mut self, env: Env, serial: i32) {
+        if self.cur.as_ref().and_then(|d| d.whole.as_ref()).is_some_and(|w| w.serial == serial) {
+            // Continue from the same place; replacing the deck releases the partial one.
+            self.resume_at = self.position(env);
+            self.cur = self.cur.as_mut().and_then(|d| d.whole.take()).map(|w| *w);
+        }
         if let Some(d) = self.next.as_mut().filter(|d| d.serial == serial) {
             d.prepared = true;
         }
@@ -511,6 +569,9 @@ impl Player {
 
     pub fn on_completed(&mut self, env: Env, serial: i32) {
         let Some(cur) = self.cur.as_ref().filter(|d| d.serial == serial) else { return };
+        if cur.whole.is_some() {
+            return; // The complete file is about to take over.
+        }
         self.dirty = true;
         if cur.broken {
             toast(env, &text(env, string::LOAD_FAILED));
@@ -941,6 +1002,7 @@ fn open(env: Env, d: &mut Deck) {
             call!(env, stream, "java/io/FileInputStream.close()V");
         }
         None => {
+            d.partial = true;
             crate::register_source(d.serial, d.fetch.clone());
             let src = env.own("Source", d.serial);
             call!(env, mp, "android/media/MediaPlayer.setDataSource(Landroid/media/MediaDataSource;)V", src);

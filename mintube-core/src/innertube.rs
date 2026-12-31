@@ -541,6 +541,7 @@ pub fn probe_client(
     visitor_data: Option<&str>,
     cookie: Option<&str>,
     verify_range: bool,
+    segmented: bool,
 ) -> ProbeOutcome {
     let endpoint = if profile.use_ytm_host { PLAYER_URL_YTM } else { PLAYER_URL_YT };
     let origin = if profile.use_ytm_host { ORIGIN_YTM } else { ORIGIN_YT };
@@ -640,11 +641,11 @@ pub fn probe_client(
 
     // Resolve HLS audio-only playlist when available (bypasses YouTube's ~1 MiB 403 wall on
     // adaptiveFormats direct URLs while delivering 128 kbps ADTS AAC across the full track).
-    // Android plays the direct file, so it skips this extra request.
+    // Android starts with the direct file and skips this extra request until it is refused.
     let hls_audio: Option<(i64, String)> = resp_json
         .pointer("/streamingData/hlsManifestUrl")
         .and_then(Value::as_str)
-        .filter(|u| !cfg!(target_os = "android") && u.starts_with("https://"))
+        .filter(|u| segmented && u.starts_with("https://"))
         .and_then(|master_url| {
             let r = agent
                 .get(master_url)
@@ -802,7 +803,7 @@ pub fn resolve_track(
         if on_cooldown {
             continue;
         }
-        let res = probe_client(agent, *profile, video_id, cache.visitor_data.as_deref(), cookie, false);
+        let res = probe_client(agent, *profile, video_id, cache.visitor_data.as_deref(), cookie, false, !cfg!(target_os = "android"));
         let h = cache.health.entry(profile.key.to_owned()).or_default();
         if let Some(entry) = res.cached {
             h.ok = h.ok.saturating_add(1);
@@ -825,6 +826,21 @@ pub fn resolve_track(
         last_status = format!("{}:{}", profile.key, res.status);
     }
     Err(format!("No direct stream ({last_status})"))
+}
+
+/// Segmented (HLS) stream of a track, for when the direct file is refused partway.
+#[cfg_attr(not(target_os = "android"), allow(dead_code))]
+pub fn resolve_segmented(
+    agent: &crate::http::Client,
+    visitor_data: Option<&str>,
+    video_id: &str,
+    cookie: Option<&str>,
+) -> Result<CachedUrl, String> {
+    CLIENTS
+        .iter()
+        .filter_map(|p| probe_client(agent, *p, video_id, visitor_data, cookie, false, true).cached)
+        .find(|entry| entry.hls_url.is_some())
+        .ok_or_else(|| "No segmented stream".to_owned())
 }
 
 fn is_safe_track_id(id: &str) -> bool {
