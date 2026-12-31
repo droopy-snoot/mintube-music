@@ -19,6 +19,8 @@ const PLAYER_URL_YTM: &str = "https://music.youtube.com/youtubei/v1/player?prett
 const SEARCH_URL_YTM: &str = "https://music.youtube.com/youtubei/v1/search?prettyPrint=false";
 const BROWSE_URL_YTM: &str = "https://music.youtube.com/youtubei/v1/browse?prettyPrint=false";
 const SUGGEST_URL_YTM: &str = "https://music.youtube.com/youtubei/v1/music/get_search_suggestions?prettyPrint=false";
+const LIKE_URL_YTM: &str = "https://music.youtube.com/youtubei/v1/like/like?prettyPrint=false";
+const UNLIKE_URL_YTM: &str = "https://music.youtube.com/youtubei/v1/like/removelike?prettyPrint=false";
 const NEXT_URL_YTM: &str = "https://music.youtube.com/youtubei/v1/next?prettyPrint=false";
 const PROBE_BYTES: usize = 16 * 1024;
 const URL_SAFETY_MARGIN_SECS: i64 = 300;
@@ -1769,6 +1771,85 @@ pub fn fetch_radio(
     Ok(out)
 }
 
+/// Whether the signed-in user likes this song.
+#[cfg_attr(not(target_os = "android"), allow(dead_code))]
+pub fn fetch_liked(
+    agent: &crate::http::Client,
+    video_id: &str,
+    visitor_data: Option<&str>,
+    cookie: Option<&str>,
+) -> Result<bool, String> {
+    let body = json!({
+        "videoId": video_id,
+        "isAudioOnly": true,
+        "context": build_client_json(CLIENTS[3], visitor_data),
+    });
+    let json = post_ytm_json(agent, NEXT_URL_YTM, body, cookie)?;
+    find_liked(&json, video_id).ok_or_else(|| "no like state".to_owned())
+}
+
+/// YouTube answers in one of two formats: the button itself, or a separate state whose key
+/// contains the video id.
+fn find_liked(v: &Value, video_id: &str) -> Option<bool> {
+    match v {
+        Value::Object(map) => {
+            if let Some(e) = map.get("likeStatusEntity") {
+                let key = decode_key(e.get("key").and_then(Value::as_str).unwrap_or(""));
+                if key.windows(video_id.len()).any(|w| w == video_id.as_bytes()) {
+                    return e.get("likeStatus").and_then(Value::as_str).map(|s| s == "LIKE");
+                }
+            }
+            if let Some(b) = map.get("likeButtonRenderer") {
+                if b.pointer("/target/videoId").and_then(Value::as_str) == Some(video_id) {
+                    return b.get("likeStatus").and_then(Value::as_str).map(|s| s == "LIKE");
+                }
+            }
+            map.values().find_map(|c| find_liked(c, video_id))
+        }
+        Value::Array(items) => items.iter().find_map(|c| find_liked(c, video_id)),
+        _ => None,
+    }
+}
+
+/// URL-safe base64, up to the padding.
+fn decode_key(key: &str) -> Vec<u8> {
+    let (mut out, mut bits, mut n) = (Vec::new(), 0u32, 0);
+    for c in key.bytes() {
+        let v = match c {
+            b'A'..=b'Z' => c - b'A',
+            b'a'..=b'z' => c - b'a' + 26,
+            b'0'..=b'9' => c - b'0' + 52,
+            b'-' => 62,
+            b'_' => 63,
+            _ => break,
+        };
+        bits = bits << 6 | u32::from(v);
+        n += 6;
+        if n >= 8 {
+            n -= 8;
+            out.push((bits >> n) as u8);
+        }
+    }
+    out
+}
+
+/// Like a song, or take the like back.
+#[cfg_attr(not(target_os = "android"), allow(dead_code))]
+pub fn set_liked(
+    agent: &crate::http::Client,
+    video_id: &str,
+    liked: bool,
+    visitor_data: Option<&str>,
+    cookie: &str,
+) -> Result<(), String> {
+    let body = json!({
+        "target": { "videoId": video_id },
+        "context": build_client_json(CLIENTS[3], visitor_data),
+    });
+    let url = if liked { LIKE_URL_YTM } else { UNLIKE_URL_YTM };
+    post_ytm_json(agent, url, body, Some(cookie)).map(|_| ())
+}
+
 fn collect_radio(v: &Value, out: &mut Vec<Track>) {
     match v {
         Value::Object(map) => {
@@ -2351,6 +2432,22 @@ fn collect_rows(v: &Value, out: &mut Vec<ListRow>, limit: usize, prefer_collecti
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn reads_the_like_state_of_the_right_song() {
+        let button = |id: &str, s: &str| json!({"likeButtonRenderer": {"target": {"videoId": id}, "likeStatus": s}});
+        let v = json!({"actions": [button("other", "LIKE"), button("this", "INDIFFERENT")]});
+        assert_eq!(find_liked(&v, "this"), Some(false));
+        assert_eq!(find_liked(&v, "other"), Some(true));
+        assert_eq!(find_liked(&button("this", "DISLIKE"), "this"), Some(false));
+        assert_eq!(find_liked(&v, "missing"), None);
+
+        let entity = |s: &str| json!({"mutations": [{"payload": {"likeStatusEntity": {
+            "key": "EgtIUi1RZG1NUVJTSSA-KAE%3D", "likeStatus": s}}}]});
+        assert_eq!(find_liked(&entity("LIKE"), "HR-QdmMQRSI"), Some(true));
+        assert_eq!(find_liked(&entity("INDIFFERENT"), "HR-QdmMQRSI"), Some(false));
+        assert_eq!(find_liked(&entity("LIKE"), "LZQ-heAR8Lc"), None);
+    }
 
     #[test]
     fn follows_the_list_and_not_its_suggestions() {

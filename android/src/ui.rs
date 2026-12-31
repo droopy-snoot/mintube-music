@@ -13,7 +13,7 @@ use crate::jni::{Env, Global, Obj};
 use crate::player::{system_service, Cmd, Player, Repeat, HERO_PX};
 use crate::r::{color, drawable, id, layout, string};
 use crate::session::{self, Health};
-use crate::{art, cancel, context, later, post, runnable, text, toast, Ev, Timer};
+use crate::{art, cancel, context, later, like, post, runnable, text, toast, Ev, Timer};
 
 const VISIBLE: i32 = 0;
 const GONE: i32 = 8;
@@ -449,7 +449,7 @@ impl Ui {
         self.act = Some(act);
         let on = env.own("On", 0);
         let buttons = [
-            id::ACCOUNT, id::STATUS, id::MINI, id::MINI_PLAY, id::MINI_NEXT, id::NOW_CLOSE, id::NOW_SAVE,
+            id::ACCOUNT, id::STATUS, id::MINI, id::MINI_PLAY, id::MINI_NEXT, id::NOW_CLOSE, id::NOW_LIKE, id::NOW_SAVE,
             id::NOW_LYRICS, id::NOW_QUEUE, id::NOW_ART, id::SHUFFLE, id::PREV, id::PLAY, id::NEXT, id::REPEAT,
         ];
         for id in buttons.into_iter().chain(TABS.map(|t| t.0)) {
@@ -951,6 +951,7 @@ impl Ui {
             id::ACCOUNT => self.account_menu(env),
             id::MINI => {
                 self.set_now(env, true);
+                self.render_now(env, p); // Now the like button matters.
                 self.tick(env, p); // While paused nothing else would place the seek bar.
             }
             id::NOW_CLOSE => self.set_now(env, false),
@@ -961,6 +962,8 @@ impl Ui {
             id::REPEAT => p.cycle_repeat(env),
             id::NOW_LYRICS => self.toggle_panel(env, Panel::Lyrics, p),
             id::NOW_QUEUE => self.toggle_panel(env, Panel::Queue, p),
+            id::NOW_LIKE if self.expired || innertube::load_cookie_header().is_none() => self.open_web(env),
+            id::NOW_LIKE => p.command(env, Cmd::Like),
             id::NOW_SAVE => {
                 if let Some(mut t) = p.track().cloned() {
                     if t.duration.is_empty() {
@@ -1048,8 +1051,17 @@ impl Ui {
     }
 
     /// Everything account-specific on screen is stale now.
+    /// Show the Liked tab from the network the next time it is opened.
+    pub fn likes_changed(&mut self) {
+        let _ = self.known(Tab::Liked);
+        if let Some(l) = self.loaded.as_mut().and_then(|l| l.get_mut(&Tab::Liked)) {
+            l.2 = 0;
+        }
+    }
+
     fn identity_changed(&mut self, env: Env) {
         self.loaded = None;
+        like::forget();
         fetch::forget_pages();
         let page = match self.stack.first().map(|s| s.0.clone()).or(self.page.clone()) {
             Some(Page::Tab(t)) => Page::Tab(t),
@@ -1297,6 +1309,15 @@ impl Ui {
         let one = p.repeat == Repeat::One;
         set_icon(env, repeat, if one { drawable::IC_REPEAT_ONE } else { drawable::IC_REPEAT }, string::REPEAT);
         lit(env, repeat, p.repeat != Repeat::Off);
+        if self.now_open && self.visible && innertube::load_cookie_header().is_some() {
+            like::ask(&t.id);
+        }
+        let liked = like::get(&t.id) == Some(true);
+        let (icon, label) =
+            if liked { (drawable::IC_LIKED, string::UNLIKE) } else { (drawable::IC_LIKE, string::LIKE) };
+        let v = self.view(env, id::NOW_LIKE);
+        set_icon(env, v, icon, label);
+        lit(env, v, liked);
         let saved = fetch::is_offline(&t.id);
         let (icon, label) =
             if saved { (drawable::IC_SAVED, string::UNSAVE) } else { (drawable::IC_SAVE, string::SAVE) };

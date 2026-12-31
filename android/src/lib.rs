@@ -8,6 +8,7 @@
 
 #[macro_use]
 mod jni;
+mod like;
 mod art;
 #[path = "../../mintube-core/src/auth.rs"]
 #[allow(dead_code)]
@@ -57,6 +58,10 @@ pub enum Ev {
     Page(String),
     Timer(Timer),
     Rows(u64, ui::Listed),
+    /// Whether a song is liked, for a profile.
+    LikeKnown(u64, String, Result<bool, String>),
+    /// A like or unlike reached YouTube, or not.
+    LikeSent(u64, String, bool, Result<(), String>),
     /// The end of the list is near.
     NearEnd,
     /// The page after the one with this token.
@@ -211,6 +216,16 @@ impl App {
             Ev::ServiceGone => p.on_service_gone(env),
             Ev::TaskRemoved => p.on_task_removed(env),
             Ev::Timer(Timer::Idle) => p.shut_down(env),
+            Ev::LikeKnown(profile, id, result) => {
+                p.dirty |= result.is_ok();
+                like::known(profile, id, result);
+            }
+            Ev::LikeSent(profile, id, liked, result) => {
+                p.dirty = true;
+                if like::sent(env, profile, id, liked, result) {
+                    self.ui.likes_changed();
+                }
+            }
             other => self.ui.handle(env, other, p),
         }
         if std::mem::take(&mut self.player.dirty) {
@@ -301,6 +316,7 @@ fn native(class: &str, method: &str) -> *mut c_void {
         ("Remote", "onSkipToNext") => remote_next as *mut c_void,
         ("Remote", "onSkipToPrevious") => remote_prev as *mut c_void,
         ("Remote", "onSeekTo") => remote_seek as *mut c_void,
+        ("Remote", "onCustomAction") => remote_like as *mut c_void,
         ("Noisy", "onReceive") => noisy as *mut c_void,
         ("Web", "onPageFinished") => web_page as *mut c_void,
         _ => panic!("no implementation for {class}.{method}"),
@@ -344,6 +360,7 @@ extern "system" fn svc_start(e: Raw, this: Obj, intent: Obj, _: i32, _: i32) -> 
             Some("toggle") => Some(Cmd::Toggle),
             Some("next") => Some(Cmd::Next),
             Some("prev") => Some(Cmd::Prev),
+            Some("like") => Some(Cmd::Like),
             _ => None,
         };
     }
@@ -480,6 +497,10 @@ extern "system" fn remote_prev(_: Raw, _: Obj) {
 }
 extern "system" fn remote_seek(_: Raw, _: Obj, ms: i64) {
     emit(Ev::Remote(Cmd::Seek(ms)));
+}
+/// Liking is the only custom action.
+extern "system" fn remote_like(_: Raw, _: Obj, _: Obj, _: Obj) {
+    emit(Ev::Remote(Cmd::Like));
 }
 extern "system" fn noisy(_: Raw, _: Obj, _: Obj, _: Obj) {
     emit(Ev::Remote(Cmd::Pause));

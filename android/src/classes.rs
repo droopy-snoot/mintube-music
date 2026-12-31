@@ -119,6 +119,7 @@ pub const CLASSES: &[Class] = &[
             ("onSkipToNext", "()V"),
             ("onSkipToPrevious", "()V"),
             ("onSeekTo", "(J)V"),
+            ("onCustomAction", "(Ljava/lang/String;Landroid/os/Bundle;)V"),
         ],
     },
     Class {

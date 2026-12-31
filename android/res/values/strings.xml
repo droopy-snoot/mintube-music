@@ -43,4 +43,7 @@
     <string name="profiles_failed">Could not load your profiles</string>
     <string name="sign_in_again">Session expired. Tap to sign in again.</string>
     <string name="no_webview">Signing in needs Android System WebView, which is missing or disabled.</string>
+    <string name="like">Like</string>
+    <string name="unlike">Remove like</string>
+    <string name="like_failed">Could not change the like</string>
 </resources>

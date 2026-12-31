@@ -173,6 +173,7 @@
 
             <ImageButton android:id="@+id/now_close" style="@style/Icon" android:src="@drawable/ic_down" android:contentDescription="@string/close" />
             <Space android:layout_width="0dp" android:layout_height="1dp" android:layout_weight="1" />
+            <ImageButton android:id="@+id/now_like" style="@style/Icon" android:src="@drawable/ic_like" android:contentDescription="@string/like" />
             <ImageButton android:id="@+id/now_save" style="@style/Icon" android:src="@drawable/ic_save" android:contentDescription="@string/save" />
             <ImageButton android:id="@+id/now_lyrics" style="@style/Icon" android:src="@drawable/ic_lyrics" android:contentDescription="@string/lyrics" />
             <ImageButton android:id="@+id/now_queue" style="@style/Icon" android:src="@drawable/ic_queue" android:contentDescription="@string/queue" />
