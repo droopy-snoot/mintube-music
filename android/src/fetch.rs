@@ -11,6 +11,7 @@ use std::thread;
 use std::time::{Duration, SystemTime};
 
 use crate::innertube::{self, ListRow, ResolverCache, Track};
+use crate::player::Saved;
 use crate::{post, Ev};
 
 const CHUNK: u64 = 1024 * 1024;
@@ -51,6 +52,21 @@ pub fn forget_visitor() {
     c.visitor_data = None;
     *lock(&VISITOR) = None;
     innertube::save_cache(&c);
+}
+
+fn queue_path() -> PathBuf {
+    PathBuf::from(std::env::var_os("HOME").unwrap_or_default()).join("queue.json")
+}
+
+pub fn save_queue(q: &Saved) {
+    let (path, tmp) = (queue_path(), queue_path().with_extension("tmp"));
+    if let Ok(json) = serde_json::to_vec(q) {
+        let _ = fs::write(&tmp, json).and_then(|()| fs::rename(&tmp, &path));
+    }
+}
+
+pub fn load_queue() -> Option<Saved> {
+    serde_json::from_slice(&fs::read(queue_path()).ok()?).ok()
 }
 
 // ---- Last seen tabs, so the app opens with content instead of a spinner ----

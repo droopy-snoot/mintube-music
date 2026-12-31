@@ -10,7 +10,7 @@ Size: **S** an hour or so · **M** a session · **L** several sessions. Order in
 - [x] **Search as you type.** Suggestions with playable songs after each short pause; the full song search is added underneath when typing stops.
 - [x] **Switch profile.** Account button lists every channel of the account, with a tick on the active one.
 - [ ] **Session expiry.** Long-lived logins must refresh themselves; when they cannot, say so and offer to sign in again instead of "Could not load". (M)
-- [ ] **Restore the queue** after the system kills the app: song, position, shuffle and repeat. (S)
+- [x] **Restore the queue** after the system kills the app: song, position, shuffle and repeat. (S)
 - [ ] **Test matrix:** Android 8, 10, 13 and 17; Bluetooth headset; a phone call during playback; headphones unplugged. (M)
 - [ ] **One-hour battery run** on a real phone, compared with the official app. Publish the numbers, whatever they are. (S)
 - [ ] **Segmented (HLS) fallback** when YouTube refuses the direct file after the first megabyte, as already seen on desktop. (M)
