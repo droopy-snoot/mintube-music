@@ -1308,7 +1308,8 @@ impl Ui {
         let _ = env.error();
         let w = new!(env, "android/webkit/WebView(Landroid/content/Context;)V", act);
         if w.is_null() || env.error().is_some() {
-            return toast(env, &text(env, string::LOAD_FAILED));
+            // Some systems without Google apps ship no WebView at all.
+            return toast(env, &text(env, string::NO_WEBVIEW));
         }
         let s = call!(env, w, "android/webkit/WebView.getSettings()Landroid/webkit/WebSettings;").obj();
         call!(env, s, "android/webkit/WebSettings.setJavaScriptEnabled(Z)V", true);
