@@ -1,0 +1,6 @@
+* Songs that YouTube cuts off after about a minute now play to the end
+* Search as you type
+* Switch between the profiles of your account
+* The queue, song and position come back after the app is closed
+* The session renews itself, and the app says so when it ends
+* Faster start and much smaller covers

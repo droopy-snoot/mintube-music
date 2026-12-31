@@ -1,0 +1,6 @@
+* Músicas que o YouTube interrompia depois de cerca de um minuto agora tocam até o fim
+* Busca enquanto você digita
+* Troca entre os perfis da sua conta
+* A fila, a música e a posição voltam depois que o app é fechado
+* A sessão se renova sozinha, e o app avisa quando ela termina
+* Abertura mais rápida e capas bem menores
