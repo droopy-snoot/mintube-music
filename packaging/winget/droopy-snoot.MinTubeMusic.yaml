@@ -1,6 +1,6 @@
 # yaml-language-server: $schema=https://aka.ms/winget-manifest.singleton.1.6.0.schema.json
 PackageIdentifier: droopy-snoot.MinTubeMusic
-PackageVersion: 1.2.1
+PackageVersion: 1.3.0
 PackageLocale: en-US
 Publisher: droopy-snoot
 PublisherUrl: https://github.com/droopy-snoot
@@ -19,8 +19,8 @@ Installers:
   - Architecture: x64
     InstallerType: inno
     Scope: user
-    InstallerUrl: https://github.com/droopy-snoot/mintube-music/releases/download/v1.2.1/mintube-music-v1.2.1-x86_64-windows-setup.exe
-    InstallerSha256: 68669E45F14B75B33FCA0F76BEA045B536ECC8D285430DB8530404AC4CD78919
+    InstallerUrl: https://github.com/droopy-snoot/mintube-music/releases/download/v1.3.0/mintube-music-v1.3.0-x86_64-windows-setup.exe
+    InstallerSha256: 766D245B29738565C5ED369B060261CE068E7F2087F0C494C07D91991B4052E1
     InstallerSwitches:
       Silent: /VERYSILENT /NORESTART /CURRENTUSER
 ManifestType: singleton
