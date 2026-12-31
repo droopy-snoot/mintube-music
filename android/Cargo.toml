@@ -1,6 +1,6 @@
 [package]
 name = "mintube-android"
-version = "1.1.0"
+version = "1.2.0"
 edition = "2021"
 description = "MinTube Music for Android: a pure-Rust, battery-first YouTube Music player"
 license = "MIT"
