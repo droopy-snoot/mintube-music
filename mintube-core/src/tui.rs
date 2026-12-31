@@ -35,7 +35,7 @@ use crate::i18n::t;
 use crate::img::decode_to_square_rgba;
 use crate::likes::{Change, Likes, Sent};
 use crate::innertube::{
-    cached_audio_for, download_track, ensure_visitor_data, fetch_browse_page, fetch_cover_bytes,
+    cache_path, cached_audio_for, download_track, ensure_visitor_data, fetch_browse_page, fetch_cover_bytes,
     fetch_liked, set_liked,
     fetch_lyrics_data, fetch_mini_cover_bytes, fetch_radio, invalidate_cached_url,
     list_local_downloads, load_cache, load_cookie_header, load_volume_pct, local_download_for,
@@ -250,6 +250,8 @@ struct App {
     input_mode: InputMode,
     search_query: String,
     live_query: String,
+    recent: Vec<String>,
+    recent_path: std::path::PathBuf,
     search_seq: u64,
     search_suggested: u64,
     search_complete: bool,
@@ -382,6 +384,7 @@ impl App {
         ensure_visitor_data(&http_client, &mut cache, cookie.as_deref());
         let init_vd = cache.visitor_data.clone();
         let resolver_cache = Arc::new(Mutex::new(cache));
+        let recent_path = cache_path().with_file_name("searches.json");
         let mut list_state = ListState::default();
         list_state.select(Some(0));
         let start_source = if cookie.is_some() {
@@ -399,6 +402,8 @@ impl App {
                 InputMode::Search
             },
             search_query: String::new(),
+            recent: crate::recent::list(&recent_path),
+            recent_path,
             live_query: String::new(),
             search_seq: 0,
             search_suggested: 0,
@@ -805,6 +810,62 @@ impl App {
         }
     }
 
+    /// The recent searches, when they are what the list area shows; empty otherwise.
+    fn recent_shown(&self) -> &[String] {
+        let rows_empty = self.lists[Source::Search.index()].is_empty();
+        if shows_recent(self.source, self.sub_view.is_some(), &self.search_query, rows_empty) {
+            &self.recent
+        } else {
+            &[]
+        }
+    }
+
+    /// How many lines of the list area can be selected.
+    fn shown_len(&self) -> usize {
+        match self.recent_shown().len() {
+            0 => self.visible_rows().len(),
+            n => n,
+        }
+    }
+
+    fn remember_search(&mut self) {
+        if self.live_query.is_empty() {
+            return;
+        }
+        if let Some(dir) = self.recent_path.parent() {
+            let _ = std::fs::create_dir_all(dir);
+        }
+        crate::recent::add(&self.recent_path, &self.live_query);
+        self.recent = crate::recent::list(&self.recent_path);
+    }
+
+    fn run_recent(&mut self, at: usize) {
+        let Some(q) = self.recent_shown().get(at).cloned() else {
+            return;
+        };
+        self.input_mode = InputMode::None;
+        self.search_query = q;
+        self.list_state.select(Some(0));
+        self.spawn_search();
+        self.remember_search();
+    }
+
+    fn remove_selected_recent(&mut self) {
+        let at = self.list_state.selected().unwrap_or(0);
+        let Some(q) = self.recent_shown().get(at) else {
+            return;
+        };
+        crate::recent::remove(&self.recent_path, q);
+        self.recent = crate::recent::list(&self.recent_path);
+        self.list_state.select(self.recent.len().checked_sub(1).map(|last| at.min(last)));
+    }
+
+    fn clear_recent(&mut self) {
+        crate::recent::clear(&self.recent_path);
+        self.recent = crate::recent::list(&self.recent_path);
+        self.list_state.select(None);
+    }
+
     fn set_status(&mut self, msg: impl Into<String>, is_err: bool) {
         self.status = msg.into();
         self.status_is_err = is_err;
@@ -830,7 +891,7 @@ impl App {
         } else {
             self.set_status(format!("{} items", self.lists[src.index()].len()), false);
         }
-        let len = self.visible_rows().len();
+        let len = self.shown_len();
         self.list_state.select((len > 0).then_some(0));
     }
 
@@ -1170,6 +1231,12 @@ impl App {
     }
 
     fn activate_selected(&mut self) {
+        if !self.recent_shown().is_empty() {
+            if let Some(at) = self.list_state.selected() {
+                self.run_recent(at);
+            }
+            return;
+        }
         let rows = self.visible_rows();
         let Some(idx) = self.list_state.selected() else {
             return;
@@ -1177,6 +1244,9 @@ impl App {
         let Some(row) = rows.get(idx).cloned() else {
             return;
         };
+        if self.source == Source::Search && self.sub_view.is_none() {
+            self.remember_search();
+        }
         match row {
             ListRow::Collection(c) => self.open_collection(c.browse_id, c.title),
             ListRow::Track(track) => self.play_track(rows, track, false),
@@ -1520,7 +1590,7 @@ impl App {
     }
 
     fn move_sel(&mut self, delta: isize) {
-        let len = self.visible_rows().len();
+        let len = self.shown_len();
         if len == 0 {
             self.list_state.select(None);
             return;
@@ -2763,6 +2833,7 @@ fn draw_main(f: &mut ratatui::Frame, area: Rect, app: &mut App, visible: &[ListR
     });
     let hdr_right = if has_any_dur { "TIME" } else { "" };
 
+    let recent = app.recent_shown().to_vec();
     let col_hdr = Line::from(vec![
         Span::raw(" ".repeat(lead_w)),
         Span::styled(pad_w("TITLE", title_w), Style::default().fg(FG_DIM)),
@@ -2772,9 +2843,41 @@ fn draw_main(f: &mut ratatui::Frame, area: Rect, app: &mut App, visible: &[ListR
         Span::styled(format!("{:>width$}", hdr_right, width = dur_w), Style::default().fg(FG_DIM)),
         Span::raw(" ".repeat(right_pad)),
     ]);
-    f.render_widget(Paragraph::new(col_hdr).style(Style::default().bg(BG)), chunks[2]);
-
     app.last_list_area = chunks[3];
+    if !recent.is_empty() {
+        let heading = t("Recent searches");
+        // The keys are letters, so they are only offered outside the search box.
+        let hint = if app.input_mode == InputMode::None { t("[x] remove  [C] clear") } else { "" };
+        let gap = w.saturating_sub(lead_w + heading.width() + hint.width() + right_pad);
+        let mut line = vec![
+            Span::raw(" ".repeat(lead_w)),
+            Span::styled(heading, Style::default().fg(FG_SOFT).add_modifier(Modifier::BOLD)),
+        ];
+        if gap >= col_gap {
+            line.push(Span::raw(" ".repeat(gap)));
+            line.push(Span::styled(hint, Style::default().fg(FG_DIM)));
+        }
+        f.render_widget(Paragraph::new(Line::from(line)).style(Style::default().bg(BG)), chunks[2]);
+        let text_w = w.saturating_sub(lead_w + right_pad);
+        let items: Vec<ListItem> = recent
+            .iter()
+            .enumerate()
+            .map(|(i, search)| {
+                let is_sel = app.list_state.selected() == Some(i);
+                let bg = if is_sel { SEL_BG } else { BG };
+                ListItem::new(Line::from(vec![
+                    Span::styled(if is_sel { "▎" } else { " " }, Style::default().fg(MINT_2).bg(bg)),
+                    Span::styled(" ".repeat(mini_slot), Style::default().bg(bg)),
+                    Span::styled("  ⌕  ", Style::default().fg(MINT_2).bg(bg)),
+                    Span::styled(pad_w(search, text_w), Style::default().fg(FG).bg(bg)),
+                    Span::styled(" ".repeat(right_pad), Style::default().bg(bg)),
+                ]))
+            })
+            .collect();
+        f.render_stateful_widget(List::new(items).style(Style::default().bg(BG)), chunks[3], &mut app.list_state);
+        return;
+    }
+    f.render_widget(Paragraph::new(col_hdr).style(Style::default().bg(BG)), chunks[2]);
 
     if visible.is_empty() {
         let msg = if app.busy {
@@ -3073,7 +3176,7 @@ fn clear_clipboard() {
 
 fn draw_help(f: &mut ratatui::Frame, area: Rect) {
     let pw = 62.min(area.width);
-    let ph = 16.min(area.height);
+    let ph = 17.min(area.height);
     let popup = Rect {
         x: area.width.saturating_sub(pw) / 2,
         y: area.height.saturating_sub(ph) / 2,
@@ -3102,6 +3205,7 @@ fn draw_help(f: &mut ratatui::Frame, area: Rect) {
         row("[ / ]", t("Scroll lyrics"), "L", t("Refresh view")),
         row("K / ⚷", t("Sign in / Account"), "q", t("Quit")),
         row("F / ♥", t("Like / Unlike"), "P / R", t("Play / Shuffle all")),
+        row("x / C", t("Forget searches"), "", ""),
         Line::from(""),
         Line::from(Span::styled(t("  Press any key to close"), Style::default().fg(FG_DIM))),
     ])
@@ -3723,8 +3827,18 @@ pub fn run() -> io::Result<()> {
                                     let mode = app.input_mode;
                                     app.input_mode = InputMode::None;
                                     if mode == InputMode::Search {
-                                        app.spawn_search();
+                                        if app.recent_shown().is_empty() {
+                                            app.spawn_search();
+                                            app.remember_search();
+                                        } else {
+                                            app.activate_selected();
+                                        }
                                     }
+                                }
+                                KeyCode::Down | KeyCode::Up
+                                    if app.input_mode == InputMode::Search && !app.recent_shown().is_empty() =>
+                                {
+                                    app.move_sel(if key.code == KeyCode::Down { 1 } else { -1 });
                                 }
                                 KeyCode::Backspace => match app.input_mode {
                                     InputMode::Search => {
@@ -3807,9 +3921,9 @@ pub fn run() -> io::Result<()> {
                             }
                             KeyCode::Char('j') | KeyCode::Down => app.move_sel(1),
                             KeyCode::Char('k') | KeyCode::Up => app.move_sel(-1),
-                            KeyCode::Char('g') => app.list_state.select((!visible.is_empty()).then_some(0)),
+                            KeyCode::Char('g') => app.list_state.select((app.shown_len() > 0).then_some(0)),
                             KeyCode::Char('G') => {
-                                app.list_state.select(visible.len().checked_sub(1));
+                                app.list_state.select(app.shown_len().checked_sub(1));
                                 app.last_view = None;
                             }
                             KeyCode::Enter | KeyCode::Char('l') => app.activate_selected(),
@@ -3829,8 +3943,13 @@ pub fn run() -> io::Result<()> {
                             KeyCode::Char('a') => app.queue_selected(false),
                             KeyCode::Char('e') => app.queue_selected(true),
                             KeyCode::Char('x') | KeyCode::Delete => {
-                                app.remove_selected_from_queue();
+                                if app.recent_shown().is_empty() {
+                                    app.remove_selected_from_queue();
+                                } else {
+                                    app.remove_selected_recent();
+                                }
                             }
+                            KeyCode::Char('C') if !app.recent_shown().is_empty() => app.clear_recent(),
                             KeyCode::Char('C') => {
                                 app.queue.clear();
                                 app.queue_seq += 1;
@@ -3998,7 +4117,9 @@ pub fn run() -> io::Result<()> {
                                 && me.row < la.y + la.height
                             {
                                 let clicked = app.list_state.offset() + (me.row - la.y) as usize;
-                                if clicked < visible.len() {
+                                if !app.recent_shown().is_empty() {
+                                    app.run_recent(clicked);
+                                } else if clicked < visible.len() {
                                     if app.list_state.selected() == Some(clicked) {
                                         app.activate_selected();
                                     } else {
@@ -4154,6 +4275,16 @@ mod tests {
             assert_eq!(plays_whole_list(source, false), own);
             assert_eq!(plays_whole_list(source, true), source != Source::Queue);
         }
+    }
+
+    #[test]
+    fn recent_searches_show_in_an_empty_search_only() {
+        assert!(shows_recent(Source::Search, false, "", true));
+        assert!(shows_recent(Source::Search, false, "  ", true));
+        assert!(!shows_recent(Source::Search, false, "a", true));
+        assert!(!shows_recent(Source::Search, false, "", false));
+        assert!(!shows_recent(Source::Search, true, "", true));
+        assert!(!shows_recent(Source::Queue, false, "", true));
     }
 
     #[test]
@@ -4384,6 +4515,11 @@ fn plays_whole_list(source: Source, in_sub_view: bool) -> bool {
 fn random_index(seed: u64, len: usize) -> usize {
     // The low bits of a clock seed are not random enough, so take high ones of a product.
     (seed.wrapping_mul(0x9E37_79B9_7F4A_7C15) >> 32) as usize % len.max(1)
+}
+
+/// Recent searches take the place of the empty Search list while nothing is typed.
+fn shows_recent(source: Source, in_sub_view: bool, query: &str, rows_empty: bool) -> bool {
+    source == Source::Search && !in_sub_view && query.trim().is_empty() && rows_empty
 }
 
 fn matches_filter(row: &ListRow, filter: &str) -> bool {
