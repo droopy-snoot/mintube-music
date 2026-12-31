@@ -15,8 +15,6 @@ const PLAYER_URL_YT: &str = "https://www.youtube.com/youtubei/v1/player?prettyPr
 const PLAYER_URL_YTM: &str = "https://music.youtube.com/youtubei/v1/player?prettyPrint=false";
 const SEARCH_URL_YTM: &str = "https://music.youtube.com/youtubei/v1/search?prettyPrint=false";
 const BROWSE_URL_YTM: &str = "https://music.youtube.com/youtubei/v1/browse?prettyPrint=false";
-#[cfg(any(target_os = "android", test))]
-#[cfg_attr(test, allow(dead_code))]
 const SUGGEST_URL_YTM: &str = "https://music.youtube.com/youtubei/v1/music/get_search_suggestions?prettyPrint=false";
 const NEXT_URL_YTM: &str = "https://music.youtube.com/youtubei/v1/next?prettyPrint=false";
 const PROBE_BYTES: usize = 16 * 1024;
@@ -1242,8 +1240,6 @@ pub fn fetch_browse_rows(
 
 /// Songs, artists, albums and playlists matching a half-typed query. Roughly three times faster
 /// and five times smaller than a full search.
-#[cfg(any(target_os = "android", test))]
-#[cfg_attr(test, allow(dead_code))]
 pub fn search_suggestions(
     agent: &crate::http::Client,
     input: &str,
@@ -1257,7 +1253,6 @@ pub fn search_suggestions(
     Ok(out)
 }
 
-#[cfg(any(target_os = "android", test))]
 fn collect_suggestions(v: &Value, out: &mut Vec<ListRow>) {
     match v {
         Value::Object(map) => {
