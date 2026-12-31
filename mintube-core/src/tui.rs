@@ -254,6 +254,7 @@ struct App {
     lists: [Vec<ListRow>; 8],
     sub_view: Option<SubView>,
     queue: Vec<Track>,
+    queue_original: Option<Vec<Track>>,
     queue_idx: Option<usize>,
     shuffle: bool,
     repeat: RepeatMode,
@@ -375,6 +376,7 @@ impl App {
             lists: Default::default(),
             sub_view: None,
             queue: Vec::new(),
+            queue_original: None,
             queue_idx: None,
             shuffle: false,
             repeat: RepeatMode::Off,
@@ -875,6 +877,8 @@ impl App {
                 let start_radio = self.sub_view.is_none()
                     && matches!(self.source, Source::Search | Source::Home);
                 if self.source != Source::Queue {
+                    self.queue_original = None;
+                    self.shuffle = false;
                     if start_radio {
                         self.queue = vec![track.clone()];
                         self.queue_idx = Some(0);
@@ -945,21 +949,52 @@ impl App {
         }
     }
 
+    fn prefetch_next_in_queue(&mut self) {
+        if let Some(next_idx) = self.next_queue_index(1) {
+            if let Some(next) = self.queue.get(next_idx).cloned() {
+                if next.local_path.is_none() && self.prefetched_for.as_deref() != Some(&next.id) {
+                    self.prefetched_for = Some(next.id.clone());
+                    self.spawn_resolve(next, false);
+                }
+            }
+        }
+    }
+
+    fn toggle_shuffle(&mut self) {
+        if let Some(original) = self.queue_original.take() {
+            let cur_id = self.current.as_ref().map(|t| t.id.clone());
+            self.queue_idx = cur_id
+                .as_deref()
+                .and_then(|id| original.iter().position(|t| t.id == id))
+                .or_else(|| (!original.is_empty()).then_some(0));
+            self.queue = original;
+            self.shuffle = false;
+            self.set_status("Shuffle off", false);
+        } else {
+            self.shuffle = true;
+            if !self.queue.is_empty() {
+                self.queue_original = Some(self.queue.clone());
+                let cur = self.queue_idx.unwrap_or(0).min(self.queue.len() - 1);
+                let seed = std::time::SystemTime::now()
+                    .duration_since(std::time::UNIX_EPOCH)
+                    .map(|d| d.as_nanos() as u64)
+                    .unwrap_or(1)
+                    ^ (self as *const _ as u64)
+                    | 1;
+                shuffle_queue_keeping_current_first(&mut self.queue, cur, seed);
+                self.queue_idx = Some(0);
+            }
+            self.set_status("Shuffle on", false);
+        }
+        if self.source == Source::Queue {
+            self.list_state.select(self.queue_idx);
+        }
+        self.prefetch_next_in_queue();
+    }
+
     fn next_queue_index(&self, delta: isize) -> Option<usize> {
         if self.queue.is_empty() {
             return None;
-        }
-        if self.shuffle && delta > 0 && self.queue.len() > 1 {
-            let cur = self.queue_idx.unwrap_or(0);
-            let tick = std::time::SystemTime::now()
-                .duration_since(std::time::UNIX_EPOCH)
-                .map(|d| d.subsec_nanos() as usize)
-                .unwrap_or(1);
-            let mut next = tick % self.queue.len();
-            if next == cur {
-                next = (next + 1) % self.queue.len();
-            }
-            return Some(next);
         }
         let cur = self.queue_idx.unwrap_or(0) as isize;
         let next = cur + delta;
@@ -1011,9 +1046,15 @@ impl App {
                 .unwrap_or(0)
                 .min(self.queue.len());
             self.set_status(format!("Up next: {}", truncate_w(&track.title, 24)), false);
+            if let Some(orig) = &mut self.queue_original {
+                orig.push(track.clone());
+            }
             self.queue.insert(at, track);
         } else {
             self.set_status(format!("Queued: {}", truncate_w(&track.title, 24)), false);
+            if let Some(orig) = &mut self.queue_original {
+                orig.push(track.clone());
+            }
             self.queue.push(track);
         }
     }
@@ -1350,19 +1391,13 @@ impl App {
                     if self.queue.len() == 1
                         && self.current.as_ref().map(|t| t.id.as_str()) == Some(seed.as_str())
                     {
-                        let added = merge_radio_tracks(&mut self.queue, tracks);
+                        let added = merge_radio_tracks(&mut self.queue, tracks.clone());
+                        if let Some(orig) = &mut self.queue_original {
+                            merge_radio_tracks(orig, tracks);
+                        }
                         if added > 0 {
                             self.set_status(format!("Radio: +{added} queued"), false);
-                            if let Some(next_idx) = self.next_queue_index(1) {
-                                if let Some(next) = self.queue.get(next_idx).cloned() {
-                                    if next.local_path.is_none()
-                                        && self.prefetched_for.as_deref() != Some(&next.id)
-                                    {
-                                        self.prefetched_for = Some(next.id.clone());
-                                        self.spawn_resolve(next, false);
-                                    }
-                                }
-                            }
+                            self.prefetch_next_in_queue();
                         }
                     }
                 }
@@ -3118,16 +3153,12 @@ pub fn run() -> io::Result<()> {
                             KeyCode::Char('e') => app.queue_selected(true),
                             KeyCode::Char('C') => {
                                 app.queue.clear();
+                                app.queue_original = None;
+                                app.shuffle = false;
                                 app.queue_idx = None;
                                 app.set_status("Queue cleared", false);
                             }
-                            KeyCode::Char('s') => {
-                                app.shuffle = !app.shuffle;
-                                app.set_status(
-                                    if app.shuffle { "Shuffle on" } else { "Shuffle off" },
-                                    false,
-                                );
-                            }
+                            KeyCode::Char('s') => app.toggle_shuffle(),
                             KeyCode::Char('r') => {
                                 app.repeat = match app.repeat {
                                     RepeatMode::Off => RepeatMode::All,
@@ -3373,6 +3404,45 @@ mod tests {
         let ids: Vec<&str> = queue.iter().map(|t| t.id.as_str()).collect();
         assert_eq!(ids, vec!["seed", "next1", "next2"]);
     }
+
+    #[test]
+    fn shuffle_keeps_current_first_and_has_no_repeats() {
+        let mk = |id: &str| Track {
+            id: id.to_owned(),
+            title: id.to_owned(),
+            artist: "A".to_owned(),
+            duration: "3:00".to_owned(),
+            thumb_url: None,
+            local_path: None,
+        };
+        let mut queue: Vec<Track> = (0..10).map(|i| mk(&format!("t{i}"))).collect();
+        shuffle_queue_keeping_current_first(&mut queue, 4, 0xDEAD_BEEF_CAFE_BABEu64);
+        assert_eq!(queue[0].id, "t4");
+        let mut ids: Vec<&str> = queue.iter().map(|t| t.id.as_str()).collect();
+        ids.sort_unstable();
+        let mut expected: Vec<String> = (0..10).map(|i| format!("t{i}")).collect();
+        expected.sort_unstable();
+        let expected_ref: Vec<&str> = expected.iter().map(String::as_str).collect();
+        assert_eq!(ids, expected_ref);
+    }
+}
+
+fn shuffle_queue_keeping_current_first(queue: &mut Vec<Track>, cur_idx: usize, mut seed: u64) {
+    if queue.len() <= 1 || cur_idx >= queue.len() {
+        return;
+    }
+    let current = queue.remove(cur_idx);
+    if seed == 0 {
+        seed = 1;
+    }
+    for i in (1..queue.len()).rev() {
+        seed ^= seed << 13;
+        seed ^= seed >> 7;
+        seed ^= seed << 17;
+        let j = (seed % (i as u64 + 1)) as usize;
+        queue.swap(i, j);
+    }
+    queue.insert(0, current);
 }
 
 fn merge_radio_tracks(queue: &mut Vec<Track>, radio: Vec<Track>) -> usize {
