@@ -35,10 +35,11 @@ use crate::i18n::t;
 use crate::img::decode_to_square_rgba;
 use crate::innertube::{
     cached_audio_for, download_track, ensure_visitor_data, fetch_browse_page, fetch_cover_bytes,
-    fetch_lyrics_data, fetch_mini_cover_bytes, fetch_radio, list_local_downloads, load_cache,
-    load_cookie_header, load_volume_pct, local_download_for, make_agent, prefetch_hls_to_cache,
-    resolve_track, save_volume_pct, search_songs, search_suggestions, tidy_audio_cache, BrowsePage,
-    CachedUrl, ListRow, LyricLine, LyricsData, ResolverCache, Track, CLIENTS,
+    fetch_lyrics_data, fetch_mini_cover_bytes, fetch_radio, invalidate_cached_url,
+    list_local_downloads, load_cache, load_cookie_header, load_volume_pct, local_download_for,
+    make_agent, prefetch_hls_to_cache, resolve_track, resolve_track_excluding, save_volume_pct,
+    search_songs, search_suggestions, tidy_audio_cache, BrowsePage, CachedUrl, ListRow, LyricLine,
+    LyricsData, ResolverCache, Track, CLIENTS,
 };
 use crate::sixel::{
     compute_art_geometry, compute_mini_side_px, encode_kitty, encode_sixel, encode_sixel_mini,
@@ -301,6 +302,8 @@ struct App {
     repeat: RepeatMode,
     consecutive_failures: u32,
     failed_track_id: Option<String>,
+    healed_track_id: Option<String>,
+    current_client: Option<String>,
     playing_cache_path: Option<std::path::PathBuf>,
     list_state: ListState,
     current: Option<Track>,
@@ -440,6 +443,8 @@ impl App {
             repeat: RepeatMode::Off,
             consecutive_failures: 0,
             failed_track_id: None,
+            healed_track_id: None,
+            current_client: None,
             playing_cache_path: None,
             list_state,
             current: None,
@@ -990,6 +995,32 @@ impl App {
         });
     }
 
+    fn spawn_self_heal(&self, track: Track, failed_client: Option<String>) {
+        let tx = self.tx.clone();
+        let cookie = self.cookie.clone();
+        let agent = Arc::clone(&self.http_client);
+        let cache_arc = Arc::clone(&self.resolver_cache);
+        thread::spawn(move || {
+            let result = {
+                let mut cache = cache_arc.lock().unwrap_or_else(|e| e.into_inner());
+                invalidate_cached_url(&mut cache, &track.id, failed_client.as_deref());
+                resolve_track_excluding(
+                    &agent,
+                    &mut cache,
+                    &track.id,
+                    cookie.as_deref(),
+                    failed_client.as_deref(),
+                )
+                .map(|r| (r.entry, r.api_ms, r.from_cache))
+            };
+            let _ = tx.send(BgEvent::Resolved {
+                track,
+                result,
+                auto_play: true,
+            });
+        });
+    }
+
     fn spawn_lyrics(&self, track: Track) {
         let tx = self.tx.clone();
         let vd = self.visitor_data.clone();
@@ -1129,6 +1160,8 @@ impl App {
         self.bar.set_title(&bar_title);
 
         self.failed_track_id = None;
+        self.healed_track_id = None;
+        self.current_client = None;
         self.playing_cache_path = None;
         self.audio.stop();
         let offline = track.local_path.clone().or_else(|| local_download_for(&track.id));
@@ -1261,6 +1294,19 @@ impl App {
             let _ = std::fs::remove_file(bad_cache);
             if let Some(t) = self.current.clone() {
                 self.start_track(t);
+                return;
+            }
+        }
+        // Self-heal once per failing remote stream: evict poisoned URL, penalize client,
+        // re-resolve on a healthy alternate client (or refreshed metadata / clients.json).
+        if let Some(track) = self.current.clone() {
+            if self.healed_track_id.as_deref() != Some(track.id.as_str()) {
+                self.healed_track_id = Some(track.id.clone());
+                let bad_client = self.current_client.take();
+                self.audio.stop();
+                self.busy = true;
+                self.set_status(t("Healing stream…"), false);
+                self.spawn_self_heal(track, bad_client);
                 return;
             }
         }
@@ -1532,6 +1578,7 @@ impl App {
                 } => {
                     if self.current.as_ref().map(|t| t.id.as_str()) == Some(track.id.as_str()) {
                         self.busy = false;
+                        self.current_client = Some(entry.client.clone());
                         self.stream_meta = Some(StreamMeta {
                             itag: entry.itag,
                             api_ms,

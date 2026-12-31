@@ -9,6 +9,9 @@ use serde_json::{json, Value};
 
 pub use crate::auth::load_cookie_header;
 
+#[path = "profiles.rs"]
+pub mod profiles;
+
 pub const ORIGIN_YTM: &str = "https://music.youtube.com";
 const ORIGIN_YT: &str = "https://www.youtube.com";
 const PLAYER_URL_YT: &str = "https://www.youtube.com/youtubei/v1/player?prettyPrint=false";
@@ -83,7 +86,7 @@ pub const CLIENTS: &[ClientProfile] = &[
         key: "web_remix",
         name: "WEB_REMIX",
         client_id: "67",
-        version: "1.20261201.01.00",
+        version: "1.20261213.16.00",
         user_agent: "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/149.0.0.0 Safari/537.36",
         device_make: "",
         device_model: "",
@@ -260,12 +263,22 @@ pub fn fetch_hls_segments(
 struct ClientHealth {
     ok: u32,
     fail: u32,
+    #[serde(default)]
+    consec_fail: u32,
+    #[serde(default)]
+    last_ok_unix: i64,
     cooldown_until: i64,
 }
 
 #[derive(Debug, Default, Serialize, Deserialize)]
 pub struct ResolverCache {
     pub visitor_data: Option<String>,
+    #[serde(default)]
+    pub web_remix_version: Option<String>,
+    #[serde(default)]
+    last_meta_refresh_unix: i64,
+    #[serde(default)]
+    last_remote_heal_unix: i64,
     pub urls: HashMap<String, CachedUrl>,
     #[serde(default)]
     health: HashMap<String, ClientHealth>,
@@ -316,10 +329,14 @@ pub fn save_volume_pct(pct: u32) {
 }
 
 pub fn load_cache() -> ResolverCache {
-    fs::read_to_string(cache_path())
+    let cache: ResolverCache = fs::read_to_string(cache_path())
         .ok()
         .and_then(|s| serde_json::from_str(&s).ok())
-        .unwrap_or_default()
+        .unwrap_or_default();
+    if let Some(ref ver) = cache.web_remix_version {
+        profiles::set_live_web_remix_version(ver);
+    }
+    cache
 }
 
 pub fn save_cache(cache: &ResolverCache) {
@@ -352,6 +369,9 @@ pub fn save_cache(cache: &ResolverCache) {
     let now = now_unix_i64();
     let mut pruned = ResolverCache {
         visitor_data: cache.visitor_data.clone(),
+        web_remix_version: cache.web_remix_version.clone(),
+        last_meta_refresh_unix: cache.last_meta_refresh_unix,
+        last_remote_heal_unix: cache.last_remote_heal_unix,
         urls: cache
             .urls
             .iter()
@@ -438,13 +458,41 @@ pub fn extract_visitor_data_from_html(html: &str) -> Option<String> {
     (!val.is_empty()).then(|| val.to_owned())
 }
 
-pub fn ensure_visitor_data(
+pub fn extract_client_version_from_html(html: &str) -> Option<String> {
+    for marker in [
+        "\"INNERTUBE_CLIENT_VERSION\":\"",
+        "\"INNERTUBE_CONTEXT_CLIENT_VERSION\":\"",
+    ] {
+        if let Some(idx) = html.find(marker) {
+            let start = idx + marker.len();
+            if let Some(end) = html[start..].find('"') {
+                let val = &html[start..start + end];
+                if profiles::is_safe_version(val) {
+                    return Some(val.to_owned());
+                }
+            }
+        }
+    }
+    None
+}
+
+const META_REFRESH_MIN_INTERVAL_SECS: i64 = 120;
+const REMOTE_HEAL_MIN_INTERVAL_SECS: i64 = 6 * 3600;
+
+/// Refresh `visitorData` and live `WEB_REMIX` `clientVersion` directly from `music.youtube.com`
+/// HTML (zero extra requests when called during initial visitor discovery).
+pub fn refresh_session_metadata(
     agent: &crate::http::Client,
     cache: &mut ResolverCache,
     cookie: Option<&str>,
+    force: bool,
 ) -> bool {
-    if cache.visitor_data.is_some() {
-        return true;
+    let now = now_unix_i64();
+    if force
+        && cache.last_meta_refresh_unix > 0
+        && now - cache.last_meta_refresh_unix < META_REFRESH_MIN_INTERVAL_SECS
+    {
+        return false;
     }
     let mut req = agent
         .get(ORIGIN_YTM)
@@ -453,6 +501,7 @@ pub fn ensure_visitor_data(
     if let Some(c) = cookie {
         req = req.set("Cookie", c);
     }
+    let mut updated = false;
     if let Ok(resp) = req.call() {
         if let Some(c) = cookie {
             let _ = crate::auth::persist_set_cookies(c, &resp.set_cookies());
@@ -460,15 +509,37 @@ pub fn ensure_visitor_data(
         if let Ok(body) = resp.into_string() {
             if let Some(vd) = extract_visitor_data_from_html(&body) {
                 cache.visitor_data = Some(vd);
+                updated = true;
+            }
+            if let Some(ver) = extract_client_version_from_html(&body) {
+                profiles::set_live_web_remix_version(&ver);
+                cache.web_remix_version = Some(ver);
+                updated = true;
+            }
+            cache.last_meta_refresh_unix = now;
+            if updated {
                 save_cache(cache);
-                return true;
             }
         }
     }
-    false
+    updated
 }
 
-fn build_client_json(profile: ClientProfile, visitor_data: Option<&str>) -> Value {
+pub fn ensure_visitor_data(
+    agent: &crate::http::Client,
+    cache: &mut ResolverCache,
+    cookie: Option<&str>,
+) -> bool {
+    if cache.visitor_data.is_some() && cache.web_remix_version.is_some() {
+        return true;
+    }
+    if cache.visitor_data.is_some() {
+        return true;
+    }
+    refresh_session_metadata(agent, cache, cookie, false)
+}
+
+fn build_client_json_dyn(profile: &profiles::DynamicClientProfile, visitor_data: Option<&str>) -> Value {
     let mut client = json!({
         "clientName": profile.name,
         "clientVersion": profile.version,
@@ -485,6 +556,10 @@ fn build_client_json(profile: ClientProfile, visitor_data: Option<&str>) -> Valu
         client["visitorData"] = json!(vd);
     }
     json!({ "client": client })
+}
+
+fn build_client_json(profile: ClientProfile, visitor_data: Option<&str>) -> Value {
+    build_client_json_dyn(&profiles::DynamicClientProfile::from(profile), visitor_data)
 }
 
 fn pick_best_pure_rust_audio(resp: &Value) -> Option<(i64, String, Option<u64>, Option<String>)> {
@@ -536,6 +611,20 @@ pub struct ProbeOutcome {
     pub cached: Option<CachedUrl>,
 }
 
+#[derive(Debug, Clone, Serialize)]
+pub struct ProbeOutcomeDyn {
+    pub client: String,
+    pub status: String,
+    pub api_ms: u128,
+    pub itag: i64,
+    pub has_url: bool,
+    pub http_code: u16,
+    pub probe_bytes: usize,
+    pub range_ms: u128,
+    #[serde(skip_serializing)]
+    pub cached: Option<CachedUrl>,
+}
+
 pub fn probe_client(
     agent: &crate::http::Client,
     profile: ClientProfile,
@@ -545,9 +634,33 @@ pub fn probe_client(
     verify_range: bool,
     segmented: bool,
 ) -> ProbeOutcome {
+    let dyn_p = profiles::DynamicClientProfile::from(profile);
+    let out = probe_client_dyn(agent, &dyn_p, video_id, visitor_data, cookie, verify_range, segmented);
+    ProbeOutcome {
+        client: profile.key,
+        status: out.status,
+        api_ms: out.api_ms,
+        itag: out.itag,
+        has_url: out.has_url,
+        http_code: out.http_code,
+        probe_bytes: out.probe_bytes,
+        range_ms: out.range_ms,
+        cached: out.cached,
+    }
+}
+
+pub fn probe_client_dyn(
+    agent: &crate::http::Client,
+    profile: &profiles::DynamicClientProfile,
+    video_id: &str,
+    visitor_data: Option<&str>,
+    cookie: Option<&str>,
+    verify_range: bool,
+    segmented: bool,
+) -> ProbeOutcomeDyn {
     let endpoint = if profile.use_ytm_host { PLAYER_URL_YTM } else { PLAYER_URL_YT };
     let origin = if profile.use_ytm_host { ORIGIN_YTM } else { ORIGIN_YT };
-    let mut context = build_client_json(profile, visitor_data);
+    let mut context = build_client_json_dyn(profile, visitor_data);
     let selected_profile = (profile.send_auth && cookie.is_some()).then(crate::auth::load_selected_profile);
     if let Some(ref sp) = selected_profile {
         crate::auth::apply_profile_context(&mut context, sp);
@@ -560,9 +673,9 @@ pub fn probe_client(
     });
     let mut req = agent
         .post(endpoint)
-        .set("User-Agent", profile.user_agent)
-        .set("X-YouTube-Client-Name", profile.client_id)
-        .set("X-YouTube-Client-Version", profile.version)
+        .set("User-Agent", &profile.user_agent)
+        .set("X-YouTube-Client-Name", &profile.client_id)
+        .set("X-YouTube-Client-Version", &profile.version)
         .set("Origin", origin)
         .set("Content-Type", "application/json");
     if let Some(vd) = visitor_data {
@@ -600,8 +713,8 @@ pub fn probe_client(
             match r.into_json() {
             Ok(v) => v,
             Err(e) => {
-                return ProbeOutcome {
-                    client: profile.key,
+                return ProbeOutcomeDyn {
+                    client: profile.key.clone(),
                     status: format!("JSON_ERR:{e}"),
                     api_ms: t0.elapsed().as_millis(),
                     itag: 0,
@@ -615,8 +728,8 @@ pub fn probe_client(
         }
         },
         Err(e) => {
-            return ProbeOutcome {
-                client: profile.key,
+            return ProbeOutcomeDyn {
+                client: profile.key.clone(),
                 status: format!("HTTP_ERR:{e}"),
                 api_ms: t0.elapsed().as_millis(),
                 itag: 0,
@@ -647,11 +760,11 @@ pub fn probe_client(
     let hls_audio: Option<(i64, String)> = resp_json
         .pointer("/streamingData/hlsManifestUrl")
         .and_then(Value::as_str)
-        .filter(|u| segmented && u.starts_with("https://"))
+        .filter(|u| segmented && profile.prefer_segmented && u.starts_with("https://"))
         .and_then(|master_url| {
             let r = agent
                 .get(master_url)
-                .set("User-Agent", profile.user_agent)
+                .set("User-Agent", &profile.user_agent)
                 .call()
                 .ok()?;
             if r.status() >= 400 {
@@ -663,8 +776,8 @@ pub fn probe_client(
 
     let adaptive = pick_best_pure_rust_audio(&resp_json);
     if hls_audio.is_none() && adaptive.is_none() {
-        return ProbeOutcome {
-            client: profile.key,
+        return ProbeOutcomeDyn {
+            client: profile.key.clone(),
             status,
             api_ms,
             itag: 0,
@@ -683,8 +796,8 @@ pub fn probe_client(
     } else if let Some(u) = adaptive_url {
         (adaptive_itag, adaptive_mime, None, u)
     } else {
-        return ProbeOutcome {
-            client: profile.key,
+        return ProbeOutcomeDyn {
+            client: profile.key.clone(),
             status,
             api_ms,
             itag: adaptive_itag,
@@ -699,13 +812,13 @@ pub fn probe_client(
     let (http_code, probe_bytes, range_ms) = if verify_range {
         let t1 = Instant::now();
         let (code, got) = if let Some(ref h_uri) = hls_url {
-            match fetch_hls_segments(agent, h_uri, profile.user_agent)
+            match fetch_hls_segments(agent, h_uri, &profile.user_agent)
                 .ok()
                 .and_then(|segs| segs.into_iter().next())
             {
                 Some(seg0) => match agent
                     .get(&seg0.url)
-                    .set("User-Agent", profile.user_agent)
+                    .set("User-Agent", &profile.user_agent)
                     .call()
                 {
                     Ok(r) => {
@@ -721,7 +834,7 @@ pub fn probe_client(
         } else {
             match agent
                 .get(&url)
-                .set("User-Agent", profile.user_agent)
+                .set("User-Agent", &profile.user_agent)
                 .set("Range", &format!("bytes=0-{}", PROBE_BYTES - 1))
                 .call()
             {
@@ -755,16 +868,16 @@ pub fn probe_client(
     let cached = (http_code == 200 || http_code == 206).then(move || CachedUrl {
         expire_unix,
         url,
-        user_agent: profile.user_agent.to_owned(),
-        client: profile.key.to_owned(),
+        user_agent: profile.user_agent.clone(),
+        client: profile.key.clone(),
         itag,
         mime,
         content_length: content_len,
         hls_url,
         duration_secs,
     });
-    ProbeOutcome {
-        client: profile.key,
+    ProbeOutcomeDyn {
+        client: profile.key.clone(),
         status,
         api_ms,
         itag,
@@ -776,43 +889,87 @@ pub fn probe_client(
     }
 }
 
-pub fn resolve_track(
+/// Rank client profiles dynamically: healthy (most recent success) -> untried -> degraded ->
+/// cooled-down. Cooled-down profiles stay last so `resolve_track` never deadlocks if all clients
+/// tripped a transient error.
+fn rank_clients(
+    profiles: Vec<profiles::DynamicClientProfile>,
+    health: &HashMap<String, ClientHealth>,
+    now: i64,
+) -> Vec<(profiles::DynamicClientProfile, bool)> {
+    let mut ranked: Vec<(u8, std::cmp::Reverse<i64>, usize, profiles::DynamicClientProfile, bool)> = profiles
+        .into_iter()
+        .enumerate()
+        .map(|(orig_idx, p)| {
+            let h = health.get(&p.key);
+            let on_cd = h.is_some_and(|x| x.cooldown_until > now);
+            let (tier, last_ok) = match h {
+                _ if on_cd => (3u8, h.map_or(0, |x| x.last_ok_unix)),
+                Some(x) if x.consec_fail == 0 && x.ok > 0 => (0, x.last_ok_unix),
+                Some(x) if x.consec_fail > 0 => (2, x.last_ok_unix),
+                _ => (1, 0),
+            };
+            (tier, std::cmp::Reverse(last_ok), orig_idx, p, on_cd)
+        })
+        .collect();
+    ranked.sort_by_key(|(tier, rev_ok, idx, _, _)| (*tier, *rev_ok, *idx));
+    ranked.into_iter().map(|(_, _, _, p, cd)| (p, cd)).collect()
+}
+
+/// Evict a poisoned cached stream URL (e.g., revoked HTTP 403 before `expire_unix`) and penalize
+/// the client that produced it so the next resolve automatically picks a healthy client.
+pub fn invalidate_cached_url(cache: &mut ResolverCache, video_id: &str, failed_client: Option<&str>) {
+    cache.urls.remove(video_id);
+    if let Some(client) = failed_client {
+        let now = now_unix_i64();
+        let h = cache.health.entry(client.to_owned()).or_default();
+        h.fail = h.fail.saturating_add(1);
+        h.consec_fail = h.consec_fail.saturating_add(1);
+        if h.consec_fail >= 2 {
+            h.cooldown_until = now + COOLDOWN_SECS;
+        }
+    }
+    save_cache(cache);
+}
+
+fn try_clients_pass(
     agent: &crate::http::Client,
     cache: &mut ResolverCache,
     video_id: &str,
     cookie: Option<&str>,
-) -> Result<ResolveResult, String> {
-    let now = now_unix_i64();
-    if let Some(entry) = cache.urls.get(video_id) {
-        let stale_non_hls_visionos = !cfg!(target_os = "android") && entry.client == "visionos" && entry.hls_url.is_none();
-        if !stale_non_hls_visionos && entry.expire_unix - URL_SAFETY_MARGIN_SECS > now {
-            return Ok(ResolveResult {
-                entry: entry.clone(),
-                api_ms: 0,
-                from_cache: true,
-            });
-        }
-    }
-    ensure_visitor_data(agent, cache, cookie);
-
-    let mut last_status = String::new();
-    for profile in CLIENTS {
-        let on_cooldown = cache
-            .health
-            .get(profile.key)
-            .map(|h| h.cooldown_until > now)
-            .unwrap_or(false);
-        if on_cooldown {
+    exclude_client: Option<&str>,
+    include_cooled_down: bool,
+    segmented: bool,
+    now: i64,
+    last_status: &mut String,
+) -> Option<ResolveResult> {
+    let profiles = profiles::active_clients(cache.web_remix_version.as_deref());
+    let ordered = rank_clients(profiles, &cache.health, now);
+    for (profile, on_cooldown) in ordered {
+        if on_cooldown && !include_cooled_down {
             continue;
         }
-        let res = probe_client(agent, *profile, video_id, cache.visitor_data.as_deref(), cookie, false, !cfg!(target_os = "android"));
-        let h = cache.health.entry(profile.key.to_owned()).or_default();
+        if exclude_client.is_some_and(|ex| ex == profile.key) {
+            continue;
+        }
+        let res = probe_client_dyn(
+            agent,
+            &profile,
+            video_id,
+            cache.visitor_data.as_deref(),
+            cookie,
+            false,
+            segmented,
+        );
+        let h = cache.health.entry(profile.key.clone()).or_default();
         if let Some(entry) = res.cached {
             h.ok = h.ok.saturating_add(1);
+            h.consec_fail = 0;
+            h.last_ok_unix = now;
             h.cooldown_until = 0;
             cache.urls.insert(video_id.to_owned(), entry.clone());
             save_cache(cache);
-            return Ok(ResolveResult {
+            return Some(ResolveResult {
                 entry,
                 api_ms: res.api_ms,
                 from_cache: false,
@@ -821,12 +978,89 @@ pub fn resolve_track(
         // Being offline says nothing about the client; only count answers YouTube actually gave.
         if !res.status.starts_with("HTTP_ERR") {
             h.fail = h.fail.saturating_add(1);
-            if h.fail >= 2 {
+            h.consec_fail = h.consec_fail.saturating_add(1);
+            if h.consec_fail >= 2 {
                 h.cooldown_until = now + COOLDOWN_SECS;
             }
         }
-        last_status = format!("{}:{}", profile.key, res.status);
+        *last_status = format!("{}:{}", profile.key, res.status);
     }
+    None
+}
+
+pub fn resolve_track(
+    agent: &crate::http::Client,
+    cache: &mut ResolverCache,
+    video_id: &str,
+    cookie: Option<&str>,
+) -> Result<ResolveResult, String> {
+    resolve_track_excluding(agent, cache, video_id, cookie, None)
+}
+
+pub fn resolve_track_excluding(
+    agent: &crate::http::Client,
+    cache: &mut ResolverCache,
+    video_id: &str,
+    cookie: Option<&str>,
+    exclude_client: Option<&str>,
+) -> Result<ResolveResult, String> {
+    let now = now_unix_i64();
+    if exclude_client.is_none() {
+        if let Some(entry) = cache.urls.get(video_id) {
+            let stale_non_hls_visionos =
+                !cfg!(target_os = "android") && entry.client == "visionos" && entry.hls_url.is_none();
+            if !stale_non_hls_visionos && entry.expire_unix - URL_SAFETY_MARGIN_SECS > now {
+                return Ok(ResolveResult {
+                    entry: entry.clone(),
+                    api_ms: 0,
+                    from_cache: true,
+                });
+            }
+        }
+    }
+    ensure_visitor_data(agent, cache, cookie);
+
+    let segmented = !cfg!(target_os = "android");
+    let mut last_status = String::new();
+
+    // Pass 1: healthy / untried / degraded clients (best-first by recent success).
+    if let Some(res) = try_clients_pass(
+        agent, cache, video_id, cookie, exclude_client, false, segmented, now, &mut last_status,
+    ) {
+        return Ok(res);
+    }
+
+    // Pass 2: deadlock escape — if all clients were cooled down or excluded, retry all anyway.
+    if let Some(res) = try_clients_pass(
+        agent, cache, video_id, cookie, None, true, segmented, now, &mut last_status,
+    ) {
+        return Ok(res);
+    }
+
+    // Self-heal escalation #1: refresh stale visitorData + live WEB_REMIX clientVersion and retry.
+    if refresh_session_metadata(agent, cache, cookie, true) {
+        if let Some(res) = try_clients_pass(
+            agent, cache, video_id, cookie, None, true, segmented, now, &mut last_status,
+        ) {
+            return Ok(res);
+        }
+    }
+
+    // Self-heal escalation #2 (desktop last-resort, max once / 6h): fetch pinned data-only
+    // clients.json from GitHub and retry immediately without needing a binary rebuild.
+    #[cfg(not(target_os = "android"))]
+    if now - cache.last_remote_heal_unix >= REMOTE_HEAL_MIN_INTERVAL_SECS {
+        cache.last_remote_heal_unix = now;
+        save_cache(cache);
+        if profiles::fetch_and_save_remote_clients(agent).is_ok() {
+            if let Some(res) = try_clients_pass(
+                agent, cache, video_id, cookie, None, true, segmented, now, &mut last_status,
+            ) {
+                return Ok(res);
+            }
+        }
+    }
+
     Err(format!("No direct stream ({last_status})"))
 }
 
@@ -838,11 +1072,129 @@ pub fn resolve_segmented(
     video_id: &str,
     cookie: Option<&str>,
 ) -> Result<CachedUrl, String> {
-    CLIENTS
+    profiles::active_clients(None)
         .iter()
-        .filter_map(|p| probe_client(agent, *p, video_id, visitor_data, cookie, false, true).cached)
+        .filter_map(|p| probe_client_dyn(agent, p, video_id, visitor_data, cookie, false, true).cached)
         .find(|entry| entry.hls_url.is_some())
         .ok_or_else(|| "No segmented stream".to_owned())
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct DoctorClientRow {
+    pub key: String,
+    pub version: String,
+    pub status: String,
+    pub api_ms: u128,
+    pub itag: i64,
+    pub hls_available: bool,
+    pub hls_last_seg_http: u16,
+    pub direct_over_1_5mb_http: u16,
+    pub playable_full: bool,
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct DoctorReport {
+    pub track_id: String,
+    pub live_visitor_data: bool,
+    pub pinned_web_remix_version: String,
+    pub live_web_remix_version: Option<String>,
+    pub version_drifted: bool,
+    pub search_ok: bool,
+    pub suggestions_ok: bool,
+    pub radio_ok: bool,
+    pub clients: Vec<DoctorClientRow>,
+    pub healthy: bool,
+}
+
+/// End-to-end health diagnostic for local debugging and the scheduled GitHub canary workflow.
+/// Tests live metadata discovery, search, suggestions, radio, every active client profile, and
+/// reads past 1.5 MiB / the final HLS segment to detect YouTube's throttle walls early.
+#[cfg(not(target_os = "android"))]
+pub fn run_doctor(
+    agent: &crate::http::Client,
+    cookie: Option<&str>,
+    track_id: &str,
+) -> DoctorReport {
+    let mut cache = load_cache();
+    let _ = refresh_session_metadata(agent, &mut cache, cookie, false);
+    let vd = cache.visitor_data.clone();
+    let live_ver = cache.web_remix_version.clone();
+    let pinned_ver = CLIENTS[3].version.to_owned();
+    let version_drifted = live_ver.as_deref().is_some_and(|v| v != pinned_ver);
+
+    let search_ok = search_songs(agent, "daft punk", vd.as_deref(), cookie, 5)
+        .map(|v| !v.is_empty())
+        .unwrap_or(false);
+    let suggestions_ok = search_suggestions(agent, "daft", vd.as_deref(), cookie)
+        .map(|v| !v.is_empty())
+        .unwrap_or(false);
+    let radio_ok = fetch_radio(agent, track_id, vd.as_deref(), cookie)
+        .map(|v| !v.is_empty())
+        .unwrap_or(false);
+
+    let profiles = profiles::active_clients(live_ver.as_deref());
+    let mut clients = Vec::with_capacity(profiles.len());
+    for p in profiles {
+        let out = probe_client_dyn(agent, &p, track_id, vd.as_deref(), cookie, true, true);
+        let mut hls_last_seg_http = 0u16;
+        let mut direct_over_1_5mb_http = 0u16;
+        let mut hls_available = false;
+
+        if let Some(entry) = out.cached {
+            if let Some(ref hls_url) = entry.hls_url {
+                hls_available = true;
+                if let Ok(segs) = fetch_hls_segments(agent, hls_url, &entry.user_agent) {
+                    if let Some(last) = segs.last() {
+                        if let Ok(r) = agent
+                            .get(&last.url)
+                            .set("User-Agent", &entry.user_agent)
+                            .call()
+                        {
+                            hls_last_seg_http = r.status();
+                        }
+                    }
+                }
+            }
+            if entry.hls_url.is_none() || entry.url != entry.hls_url.clone().unwrap_or_default() {
+                if let Ok(r) = agent
+                    .get(&entry.url)
+                    .set("User-Agent", &entry.user_agent)
+                    .set("Range", "bytes=1572864-1589247")
+                    .call()
+                {
+                    direct_over_1_5mb_http = r.status();
+                }
+            }
+        }
+        let playable_full =
+            (hls_last_seg_http == 200) || matches!(direct_over_1_5mb_http, 200 | 206);
+        clients.push(DoctorClientRow {
+            key: p.key,
+            version: p.version,
+            status: out.status,
+            api_ms: out.api_ms,
+            itag: out.itag,
+            hls_available,
+            hls_last_seg_http,
+            direct_over_1_5mb_http,
+            playable_full,
+        });
+    }
+
+    let any_playable = clients.iter().any(|c| c.playable_full);
+    let healthy = any_playable && search_ok;
+    DoctorReport {
+        track_id: track_id.to_owned(),
+        live_visitor_data: vd.is_some(),
+        pinned_web_remix_version: pinned_ver,
+        live_web_remix_version: live_ver,
+        version_drifted,
+        search_ok,
+        suggestions_ok,
+        radio_ok,
+        clients,
+        healthy,
+    }
 }
 
 fn is_safe_track_id(id: &str) -> bool {
@@ -1220,12 +1572,17 @@ fn send_ytm_once(
     cookie: Option<&str>,
 ) -> Result<(u16, crate::http::Response), String> {
     let profile = CLIENTS[3]; // WEB_REMIX
+    let live_ver = profiles::live_web_remix_version();
+    let client_ver = live_ver.as_deref().unwrap_or(profile.version);
     let mut payload = body.clone();
+    if let Some(c) = payload.pointer_mut("/context/client") {
+        c["clientVersion"] = json!(client_ver);
+    }
     let mut req = agent
         .post(url)
         .set("User-Agent", profile.user_agent)
         .set("X-YouTube-Client-Name", profile.client_id)
-        .set("X-YouTube-Client-Version", profile.version)
+        .set("X-YouTube-Client-Version", client_ver)
         .set("Origin", ORIGIN_YTM)
         .set("X-Origin", ORIGIN_YTM)
         .set("Referer", "https://music.youtube.com/")
@@ -2251,5 +2608,77 @@ mod tests {
         assert!(mid.exists());
         assert!(new.exists());
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn extracts_live_web_remix_version_strictly() {
+        let html = r#"<script>ytcfg.set({"INNERTUBE_CLIENT_VERSION":"1.20261213.16.00"});</script>"#;
+        assert_eq!(
+            extract_client_version_from_html(html).as_deref(),
+            Some("1.20261213.16.00")
+        );
+        let fallback = r#"{"INNERTUBE_CONTEXT_CLIENT_VERSION":"1.20261215.01.00"}"#;
+        assert_eq!(
+            extract_client_version_from_html(fallback).as_deref(),
+            Some("1.20261215.01.00")
+        );
+        let bad = r#"{"INNERTUBE_CLIENT_VERSION":"1.2026/evil"}"#;
+        assert_eq!(extract_client_version_from_html(bad), None);
+    }
+
+    #[test]
+    fn ranks_clients_healthy_first_and_never_drops_cooled_down() {
+        let mk = |key: &str| profiles::DynamicClientProfile {
+            key: key.to_owned(),
+            name: "VISIONOS".to_owned(),
+            client_id: "101".to_owned(),
+            version: "1.0".to_owned(),
+            user_agent: "ua".to_owned(),
+            device_make: String::new(),
+            device_model: String::new(),
+            os_name: String::new(),
+            os_version: String::new(),
+            use_ytm_host: false,
+            send_auth: false,
+            prefer_segmented: true,
+        };
+        let list = vec![mk("cooled"), mk("degraded"), mk("untried"), mk("healthy_old"), mk("healthy_new")];
+        let mut health = HashMap::new();
+        health.insert("cooled".to_owned(), ClientHealth { ok: 1, fail: 3, consec_fail: 3, last_ok_unix: 100, cooldown_until: 5000 });
+        health.insert("degraded".to_owned(), ClientHealth { ok: 1, fail: 1, consec_fail: 1, last_ok_unix: 100, cooldown_until: 0 });
+        health.insert("healthy_old".to_owned(), ClientHealth { ok: 5, fail: 0, consec_fail: 0, last_ok_unix: 100, cooldown_until: 0 });
+        health.insert("healthy_new".to_owned(), ClientHealth { ok: 2, fail: 0, consec_fail: 0, last_ok_unix: 900, cooldown_until: 0 });
+
+        let ranked = rank_clients(list, &health, 1000);
+        let keys: Vec<&str> = ranked.iter().map(|(p, _)| p.key.as_str()).collect();
+        assert_eq!(keys, vec!["healthy_new", "healthy_old", "untried", "degraded", "cooled"]);
+        assert!(ranked.last().unwrap().1, "cooled must be flagged on_cooldown");
+    }
+
+    #[test]
+    fn invalidate_cached_url_removes_entry_and_cools_down_after_two_strikes() {
+        let mut cache = ResolverCache::default();
+        cache.urls.insert(
+            "abc12345678".to_owned(),
+            CachedUrl {
+                url: "https://example.com/a".to_owned(),
+                user_agent: "ua".to_owned(),
+                client: "visionos".to_owned(),
+                itag: 234,
+                mime: "audio/aac".to_owned(),
+                content_length: None,
+                expire_unix: now_unix_i64() + 3600,
+                hls_url: None,
+                duration_secs: None,
+            },
+        );
+        invalidate_cached_url(&mut cache, "abc12345678", Some("visionos"));
+        assert!(!cache.urls.contains_key("abc12345678"));
+        assert_eq!(cache.health["visionos"].consec_fail, 1);
+        assert_eq!(cache.health["visionos"].cooldown_until, 0);
+
+        invalidate_cached_url(&mut cache, "abc12345678", Some("visionos"));
+        assert_eq!(cache.health["visionos"].consec_fail, 2);
+        assert!(cache.health["visionos"].cooldown_until > now_unix_i64());
     }
 }
