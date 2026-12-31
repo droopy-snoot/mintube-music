@@ -46,4 +46,5 @@
     <string name="like">Like</string>
     <string name="unlike">Remove like</string>
     <string name="like_failed">Could not change the like</string>
+    <string name="play_all">Play all</string>
 </resources>

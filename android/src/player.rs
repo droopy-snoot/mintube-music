@@ -12,7 +12,7 @@ use serde::{Deserialize, Serialize};
 
 use crate::classes::PACKAGE;
 use crate::fetch::{self, Fetch};
-use crate::innertube::{now_unix_i64, Track};
+use crate::innertube::Track;
 use crate::jni::{Env, Global, Obj};
 use crate::r::{drawable, string};
 use crate::ui::clock;
@@ -268,6 +268,9 @@ impl Player {
                 self.queue.push(t);
             }
         }
+        if self.original.is_some() {
+            self.mix();
+        }
         self.queue_changed(env);
     }
 
@@ -322,22 +325,22 @@ impl Player {
             }
         } else if !self.queue.is_empty() {
             self.original = Some(self.queue.clone());
-            // Everything but the current song, in random order (xorshift + Fisher–Yates).
-            let current = self.queue.remove(self.pos);
-            let mut seed = now_unix_i64() as u64 ^ (self as *const _ as u64) | 1;
-            for i in (1..self.queue.len()).rev() {
-                seed ^= seed << 13;
-                seed ^= seed >> 7;
-                seed ^= seed << 17;
-                self.queue.swap(i, (seed % (i as u64 + 1)) as usize);
-            }
-            self.queue.insert(0, current);
+            self.queue.swap(0, self.pos);
             self.pos = 0;
+            self.mix();
             if let Some(c) = &mut self.cur {
                 c.pos = 0;
             }
         }
         self.queue_changed(env);
+    }
+
+    /// Put the songs still to come in random order.
+    fn mix(&mut self) {
+        let ahead = &mut self.queue[self.pos + 1..];
+        for i in (1..ahead.len()).rev() {
+            ahead.swap(i, random(i + 1));
+        }
     }
 
     pub fn cycle_repeat(&mut self, env: Env) {
@@ -1072,6 +1075,12 @@ fn like_button(p: &Player) -> Option<(i32, i32)> {
     } else {
         (drawable::IC_LIKE, string::LIKE)
     })
+}
+
+/// A number below `n`.
+pub fn random(n: usize) -> usize {
+    use std::hash::{BuildHasher, Hasher, RandomState};
+    (RandomState::new().build_hasher().finish() % n as u64) as usize
 }
 
 fn service_intent(env: Env, action: Option<&str>) -> Obj {
