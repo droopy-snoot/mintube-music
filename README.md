@@ -9,7 +9,7 @@
 [![Release](https://img.shields.io/github/v/release/droopy-snoot/mintube-music?color=2DD4BF&label=release&style=flat-square)](https://github.com/droopy-snoot/mintube-music/releases/latest)
 [![Rust](https://img.shields.io/badge/Rust-100%25%20native-F74C00?logo=rust&logoColor=white&style=flat-square)](https://www.rust-lang.org/)
 [![Platform](https://img.shields.io/badge/Windows%2011%20%7C%20Linux-x86__64-2DD4BF?style=flat-square)](https://github.com/droopy-snoot/mintube-music/releases)
-[![Zero Bloat](https://img.shields.io/badge/1.57%20MB-zero%20yt--dlp%20%7C%20zero%20WebView-6EE7B7?style=flat-square)](#why-mintube-music)
+[![Zero Bloat](https://img.shields.io/badge/1.9%20MB-zero%20yt--dlp%20%7C%20zero%20WebView-6EE7B7?style=flat-square)](#why-mintube-music)
 [![License: MIT](https://img.shields.io/badge/License-MIT-A49DAD.svg?style=flat-square)](LICENSE)
 
 <br />
@@ -30,14 +30,14 @@
 
 | Metric | Electron / Web | MinTube Music `v1.3.0` | Android `v1.2.0` |
 | --- | --- | --- | --- |
-| **Binary size** | `150–300+ MB` | **`1.57 MB`** (Windows) · **`2.5 MB`** (Linux) | **`2.4 MB`** APK covering three CPU types |
+| **Binary size** | `150–300+ MB` | **`1.9 MB`** (Windows) · **`2.5 MB`** (Linux) | **`2.4 MB`** APK covering three CPU types |
 | **Memory** | `250–500 MB` | **`~15 MB`** private RAM | **`~22 MB`** private RAM playing with the screen off · **`~40 MB`** on screen |
 | **Cold track resolve** | `1–5 s` (Python / `yt-dlp`) | **`479 ms`** median Linux (`423–716 ms`, HLS ADTS) · **`287 ms`** Windows | **`693 ms`** median (`632–1175 ms`) |
 | **External runtimes** | Chromium / Python / Node | **None** — uses OS-native APIs directly | **None** — system media player, codecs, and TLS; no Java or Kotlin code |
 | **Album art** | Browser GPU compositor | **Lossless Kitty Graphics** (`kitty`/`ghostty`) + **RLE Sixel** (Windows Terminal/`foot`/`wezterm`) | System image views, drawn by the phone's GPU |
 | **Audio buffer** | Unbounded growth | **Sliding HTTP `Range` window** (`512 KB` back / `1 MB` ahead) | **Whole song saved to disk in one burst**, then the network rests (`256 MB` cache) |
 
-<sub>Android figures come from an Android 15 x86-64 emulator, not a phone, using a build made shortly before `v1.1.0`; the APK and Linux sizes are from the current versions, and the other desktop figures from `v1.2.1` or earlier. Resolve is the time to look up a song and receive its first `16 KB`, over 21 songs.</sub>
+<sub>Android figures come from an Android 15 x86-64 emulator, not a phone, using a build made shortly before `v1.1.0`; the sizes are from the current versions, and the other desktop figures from `v1.2.1` or earlier. Resolve is the time to look up a song and receive its first `16 KB`, over 21 songs.</sub>
 
 ---
 
