@@ -40,8 +40,8 @@ use crate::innertube::{
     CLIENTS,
 };
 use crate::sixel::{
-    encode_kitty, encode_sixel, encode_sixel_mini, kitty_delete_all, kitty_delete_id,
-    use_kitty_graphics,
+    compute_art_geometry, compute_mini_side_px, encode_kitty, encode_sixel, encode_sixel_mini,
+    kitty_delete_all, kitty_delete_id, query_cell_px, use_kitty_graphics,
 };
 
 const LOGO_BYTES: &[u8] = include_bytes!("../assets/mintube.png");
@@ -238,8 +238,10 @@ struct App {
     lyrics_scroll: usize,
     logo_mini: Vec<Line<'static>>,
     cover_sixel: Option<(String, u32, EncodedArt)>,
+    cover_requested: Option<(String, u32)>,
     mini_sixels: HashMap<String, EncodedArt>,
     kitty_gfx: bool,
+    cell_px: (u32, u32),
     mini_requested: HashSet<String>,
     mini_tx: Sender<(String, Option<String>)>,
     last_mini_rows: HashMap<u16, (u16, String, bool, bool)>,
@@ -290,6 +292,8 @@ impl App {
         let (mini_tx, mini_rx) = mpsc::channel::<(String, Option<String>)>();
         let mini_out = tx.clone();
         let kitty_gfx = use_kitty_graphics();
+        let cell_px = query_cell_px();
+        let mini_side = compute_mini_side_px(cell_px.0, cell_px.1, kitty_gfx);
         let http_client = Arc::new(make_agent());
         let mini_agent = Arc::clone(&http_client);
         thread::spawn(move || {
@@ -297,8 +301,7 @@ impl App {
                 let Some(bytes) = fetch_mini_cover_bytes(&mini_agent, &id, thumb_url.as_deref()) else {
                     continue;
                 };
-                let side = if kitty_gfx { 48 } else { 20 };
-                let Some(img) = decode_to_square_rgba(&bytes, side) else {
+                let Some(img) = decode_to_square_rgba(&bytes, mini_side) else {
                     continue;
                 };
                 let encoded = if kitty_gfx {
@@ -356,8 +359,10 @@ impl App {
             lyrics_scroll: 0,
             logo_mini,
             cover_sixel: None,
+            cover_requested: None,
             mini_sixels: HashMap::new(),
             kitty_gfx,
+            cell_px,
             mini_requested: HashSet::new(),
             mini_tx,
             last_mini_rows: HashMap::new(),
@@ -798,18 +803,28 @@ impl App {
         });
     }
 
-    fn spawn_cover(&self, track: Track) {
-        if self.cover_sixel.as_ref().map(|(id, _, _)| id.as_str()) == Some(track.id.as_str()) {
+    fn spawn_cover(&mut self, track: Track) {
+        let art_w = if self.last_art_area.width > 0 {
+            self.last_art_area.width
+        } else {
+            35
+        };
+        let art_h = if self.last_art_area.height > 0 {
+            self.last_art_area.height
+        } else {
+            10
+        };
+        let (side_px, _, _) =
+            compute_art_geometry(art_w, art_h, self.cell_px.0, self.cell_px.1, self.kitty_gfx);
+        if self.cover_sixel.as_ref().map(|(id, s, _)| (id.as_str(), *s))
+            == Some((track.id.as_str(), side_px))
+            || self.cover_requested.as_ref().map(|(id, s)| (id.as_str(), *s))
+                == Some((track.id.as_str(), side_px))
+        {
             return;
         }
-        let side_px = if self.kitty_gfx {
-            240
-        } else {
-            ((self.last_art_area.width.saturating_sub(4) as u32) / 2)
-                .min(self.last_art_area.height as u32)
-                .clamp(4, 10)
-                * 20
-        };
+        self.cover_requested = Some((track.id.clone(), side_px));
+        let mini_side = compute_mini_side_px(self.cell_px.0, self.cell_px.1, self.kitty_gfx);
         let kitty_gfx = self.kitty_gfx;
         let tx = self.tx.clone();
         let agent = Arc::clone(&self.http_client);
@@ -821,11 +836,11 @@ impl App {
                 return;
             };
             let (hero, mini) = if kitty_gfx {
-                let mini_img = decode_to_square_rgba(&bytes, 48).map(EncodedArt::Kitty);
+                let mini_img = decode_to_square_rgba(&bytes, mini_side).map(EncodedArt::Kitty);
                 (EncodedArt::Kitty(img), mini_img)
             } else {
                 let hero = EncodedArt::Sixel(encode_sixel(&img, BG_RGB));
-                let mini = decode_to_square_rgba(&bytes, 20)
+                let mini = decode_to_square_rgba(&bytes, mini_side)
                     .map(|m| EncodedArt::Sixel(encode_sixel_mini(&m, BG_RGB)));
                 (hero, mini)
             };
@@ -2738,21 +2753,35 @@ pub fn run() -> io::Result<()> {
                 // Emit full-color album art / exact MinTube logo (Kitty lossless RGBA or Sixel).
                 if drew_right && !app.show_help && !app.show_login && term_area.width > 0 && term_area.height > 0 {
                     let art = app.last_art_area;
-                    let max_cells_w = art.width.saturating_sub(4) as u32;
-                    let max_cells_h = art.height as u32;
-                    let target_cells = (max_cells_w / 2).min(max_cells_h).clamp(4, 10);
-                    let side_px = target_cells * 20;
-                    let art_cols = (side_px / 10) as u16;
-                    let art_rows_used = (side_px / 20) as u16;
-                    let cur_key = app
-                        .current
-                        .as_ref()
-                        .filter(|t| app.cover_sixel.as_ref().map(|(id, _, _)| id.as_str()) == Some(t.id.as_str()))
-                        .map(|t| t.id.clone())
-                        .unwrap_or_else(|| "__logo__".to_owned());
-                    let full_key = (cur_key.clone(), art, side_px);
+                    let (cell_w, cell_h) = app.cell_px;
+                    let (side_px, _, _) =
+                        compute_art_geometry(art.width, art.height, cell_w, cell_h, app.kitty_gfx);
+                    // Re-decode cover at the exact cell-pixel size if layout changed (e.g. after resize).
+                    if let Some(cur_track) = app.current.clone() {
+                        if app
+                            .cover_sixel
+                            .as_ref()
+                            .map(|(id, s, _)| id == &cur_track.id && *s != side_px)
+                            .unwrap_or(false)
+                        {
+                            app.spawn_cover(cur_track);
+                        }
+                    }
+                    let matched_cover = app.current.as_ref().and_then(|t| {
+                        app.cover_sixel
+                            .as_ref()
+                            .filter(|(id, _, _)| id == &t.id)
+                            .map(|(id, s, d)| (id.clone(), *s, d.clone()))
+                    });
+                    let (cur_key, draw_side_px, cover_override) = match matched_cover {
+                        Some((id, s, d)) => (id, s, Some(d)),
+                        None => ("__logo__".to_owned(), side_px, None),
+                    };
+                    let full_key = (cur_key.clone(), art, draw_side_px);
                     if app.last_sixel_key.as_ref() != Some(&full_key) {
-                        let art_data = if cur_key == "__logo__" {
+                        let art_data = if let Some(d) = cover_override {
+                            Some(d)
+                        } else {
                             if app.logo_sixel.as_ref().map(|(s, _)| *s) != Some(side_px) {
                                 app.logo_sixel = decode_to_square_rgba(LOGO_BYTES, side_px).map(|im| {
                                     let enc = if app.kitty_gfx {
@@ -2764,22 +2793,31 @@ pub fn run() -> io::Result<()> {
                                 });
                             }
                             app.logo_sixel.as_ref().map(|(_, d)| d.clone())
-                        } else {
-                            app.cover_sixel.as_ref().map(|(_, _, d)| d.clone())
                         };
                         if let Some(art_data) = art_data {
-                            let col = art.x + art.width.saturating_sub(art_cols) / 2 + 1;
-                            let row = art.y + art.height.saturating_sub(art_rows_used) / 2 + 1;
+                            let draw_cols = draw_side_px.div_ceil(cell_w).min(art.width as u32) as u16;
+                            let draw_rows = draw_side_px.div_ceil(cell_h).min(art.height as u32) as u16;
+                            let col = art.x + art.width.saturating_sub(draw_cols) / 2 + 1;
+                            let row = art.y + art.height.saturating_sub(draw_rows) / 2 + 1;
                             let out = terminal.backend_mut();
+                            let _ = write!(out, "\x1b7");
+                            if app.kitty_gfx {
+                                let _ = write!(out, "{}", kitty_delete_id(1));
+                            }
                             let blank = " ".repeat(art.width as usize);
                             for dy in 0..art.height {
-                                let _ = write!(out, "\x1b[{};{}H\x1b[48;2;19;17;21m{blank}", art.y + dy + 1, art.x + 1);
+                                let _ = write!(
+                                    out,
+                                    "\x1b[{};{}H\x1b[48;2;19;17;21m{blank}",
+                                    art.y + dy + 1,
+                                    art.x + 1
+                                );
                             }
                             let payload = match art_data {
                                 EncodedArt::Sixel(s) => s,
-                                EncodedArt::Kitty(img) => encode_kitty(&img, 1, art_cols, art_rows_used),
+                                EncodedArt::Kitty(img) => encode_kitty(&img, 1, draw_cols, draw_rows),
                             };
-                            let _ = write!(out, "\x1b7\x1b[{row};{col}H{payload}\x1b8");
+                            let _ = write!(out, "\x1b[{row};{col}H{payload}\x1b[0m\x1b8");
                             let _ = out.flush();
                         }
                         app.last_sixel_key = Some(full_key);
@@ -2829,11 +2867,15 @@ pub fn run() -> io::Result<()> {
                                 .unwrap_or(false);
                             if !key_same {
                                 use std::fmt::Write as _;
+                                let bg_sgr = if is_sel { "37;34;43" } else { "19;17;21" };
                                 let payload = match mini {
                                     EncodedArt::Sixel(s) => s.clone(),
                                     EncodedArt::Kitty(img) => encode_kitty(img, 100 + row_y as u32, 2, 1),
                                 };
-                                let _ = write!(buf_out, "\x1b[{row_y};{mini_col}H{payload}");
+                                let _ = write!(
+                                    buf_out,
+                                    "\x1b[{row_y};{mini_col}H\x1b[48;2;{bg_sgr}m  \x1b[{row_y};{mini_col}H{payload}"
+                                );
                                 app.last_mini_rows.insert(row_y, (mini_col, id.clone(), is_sel, is_cur));
                             }
                         } else {
@@ -2866,7 +2908,7 @@ pub fn run() -> io::Result<()> {
                     }
                     if !buf_out.is_empty() {
                         let out = terminal.backend_mut();
-                        let _ = write!(out, "\x1b7{buf_out}\x1b8");
+                        let _ = write!(out, "\x1b7{buf_out}\x1b[0m\x1b8");
                         let _ = out.flush();
                     }
                 } else if !app.last_mini_rows.is_empty() {
@@ -3056,6 +3098,8 @@ pub fn run() -> io::Result<()> {
                         }
                     }
                     Event::Resize(_, _) => {
+                        app.cell_px = query_cell_px();
+                        app.logo_sixel = None;
                         app.last_sixel_key = None;
                         app.last_mini_rows.clear();
                     }

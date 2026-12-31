@@ -3,9 +3,28 @@ pub struct BarHandle;
 #[cfg(not(windows))]
 impl BarHandle {
     pub fn spawn() -> Self {
-        Self
+        let h = Self;
+        h.set_title("MinTube Music");
+        h
     }
-    pub fn set_title(&self, _title: &str) {}
+    pub fn set_title(&self, title: &str) {
+        use std::io::Write;
+        let clean: String = title
+            .chars()
+            .filter(|c| !c.is_control())
+            .take(110)
+            .collect();
+        let label = if clean.is_empty() || clean == "MinTube Music" {
+            "MinTube Music".to_owned()
+        } else if clean.contains("MinTube Music") {
+            clean
+        } else {
+            format!("{clean} · MinTube Music")
+        };
+        let mut out = std::io::stdout();
+        let _ = write!(out, "\x1b]2;{label}\x07");
+        let _ = out.flush();
+    }
     #[allow(dead_code)]
     pub fn hwnd(&self) -> Option<*mut std::ffi::c_void> {
         None
