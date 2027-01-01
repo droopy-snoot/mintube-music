@@ -1468,6 +1468,24 @@ pub fn evict_audio_cache_in(dir: &Path, limit: u64) {
     }
 }
 
+/// Finished cached songs that may be deleted, with their size: not the ids in `keep`, and not
+/// `.part` files, which are still being written.
+pub fn clearable_audio_in(dir: &Path, keep: &[&str]) -> Vec<(PathBuf, u64)> {
+    let real = |p: &Path| fs::symlink_metadata(p).ok().filter(|m| !m.file_type().is_symlink());
+    if real(dir).is_none() {
+        return Vec::new();
+    }
+    let Ok(rd) = fs::read_dir(dir) else {
+        return Vec::new();
+    };
+    rd.flatten()
+        .map(|e| e.path())
+        .filter(|p| p.extension().is_some_and(|x| x == "aac" || x == "m4a"))
+        .filter(|p| !p.file_stem().and_then(|s| s.to_str()).is_some_and(|id| keep.contains(&id)))
+        .filter_map(|p| real(&p).filter(|m| m.is_file()).map(|m| (p, m.len())))
+        .collect()
+}
+
 /// Once per process start: remove interrupted `.part` downloads and enforce the 256 MB cap.
 pub fn tidy_audio_cache() {
     let dir = audio_cache_dir();
@@ -2581,6 +2599,21 @@ mod tests {
         let tagged = [b'I', b'D', b'3', 3, 0, 0, 0, 0, 0, 4, 1, 2, 3, 4, 0xff, 0xf1];
         assert_eq!(strip_id3v2(&tagged), &[0xff, 0xf1]);
         assert_eq!(strip_id3v2(&[0xff, 0xf1, 0x50]), &[0xff, 0xf1, 0x50]);
+    }
+
+    #[test]
+    fn clearing_keeps_songs_in_use_and_unfinished_files() {
+        let dir = std::env::temp_dir().join(format!("mintube-clear-{}", std::process::id()));
+        fs::create_dir_all(dir.join("folder.aac")).unwrap();
+        for name in ["old.aac", "old2.m4a", "playing.aac", "next.m4a", "busy.1.2.part", "notes.txt"] {
+            fs::write(dir.join(name), "abc").unwrap();
+        }
+        #[cfg(unix)]
+        std::os::unix::fs::symlink(dir.join("notes.txt"), dir.join("link.aac")).unwrap();
+        let mut found = clearable_audio_in(&dir, &["playing", "next"]);
+        found.sort();
+        assert_eq!(found, [(dir.join("old.aac"), 3), (dir.join("old2.m4a"), 3)]);
+        fs::remove_dir_all(&dir).unwrap();
     }
 
     #[test]

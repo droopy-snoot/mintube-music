@@ -31,11 +31,11 @@ use crate::auth::{
 };
 use crate::bar::BarHandle;
 use crate::browser_login::open_incognito_music;
-use crate::i18n::t;
+use crate::i18n::{self, t, Lang};
 use crate::img::decode_to_square_rgba;
 use crate::likes::{Change, Likes, Sent};
 use crate::innertube::{
-    cache_path, cached_audio_for, download_track, ensure_visitor_data, fetch_browse_page, fetch_cover_bytes,
+    audio_cache_dir, cache_path, cached_audio_for, clearable_audio_in, download_track, ensure_visitor_data, fetch_browse_page, fetch_cover_bytes,
     fetch_liked, set_liked,
     fetch_lyrics_data, fetch_mini_cover_bytes, fetch_radio, invalidate_cached_url,
     list_local_downloads, load_cache, load_cookie_header, load_volume_pct, local_download_for,
@@ -250,6 +250,13 @@ enum BgEvent {
     },
 }
 
+/// The open settings window.
+struct Settings {
+    row: usize,
+    choice: Option<Lang>,
+    cache_bytes: u64,
+}
+
 struct App {
     source: Source,
     input_mode: InputMode,
@@ -266,6 +273,9 @@ struct App {
     settle_due: Option<Instant>,
     filter_text: String,
     show_help: bool,
+    settings: Option<Settings>,
+    /// Language, clear cache, close.
+    last_settings_btns: [Rect; 3],
     show_login: bool,
     login_msg: String,
     login_err: bool,
@@ -428,6 +438,8 @@ impl App {
             settle_due: None,
             filter_text: String::new(),
             show_help: false,
+            settings: None,
+            last_settings_btns: [Rect::default(); 3],
             show_login: false,
             login_msg: String::new(),
             login_err: false,
@@ -573,6 +585,73 @@ impl App {
                 rotated_cookie,
             });
         });
+    }
+
+    fn clearable_audio(&self) -> Vec<(std::path::PathBuf, u64)> {
+        let playing = self.playing_cache_path.as_deref().and_then(|p| p.file_stem()?.to_str());
+        let current = self.current.as_ref().map(|t| t.id.as_str());
+        let keep: Vec<&str> = [playing, current, self.prefetched_for.as_deref()].into_iter().flatten().collect();
+        clearable_audio_in(&audio_cache_dir(), &keep)
+    }
+
+    fn open_settings(&mut self) {
+        self.settings = Some(Settings {
+            row: 0,
+            choice: i18n::choice(),
+            cache_bytes: self.clearable_audio().iter().map(|f| f.1).sum(),
+        });
+        self.needs_sixel_clear = !self.kitty_gfx;
+    }
+
+    fn close_settings(&mut self) {
+        self.settings = None;
+        self.needs_sixel_clear = !self.kitty_gfx;
+        self.last_sixel_key = None;
+        self.last_mini_rows.clear();
+    }
+
+    /// Enter or a click on a row of the settings window.
+    fn change_setting(&mut self, row: usize) {
+        let Some(s) = self.settings.as_mut() else {
+            return;
+        };
+        s.row = row;
+        if row == 0 {
+            s.choice = match s.choice {
+                None => Some(Lang::En),
+                Some(Lang::En) => Some(Lang::Pt),
+                Some(Lang::Pt) => None,
+            };
+            let choice = s.choice;
+            self.set_language(choice);
+            return;
+        }
+        // Listed again: another song may have started since the window opened.
+        let freed: u64 = self
+            .clearable_audio()
+            .into_iter()
+            .filter(|(path, _)| std::fs::remove_file(path).is_ok())
+            .map(|f| f.1)
+            .sum();
+        let left = self.clearable_audio().iter().map(|f| f.1).sum();
+        if let Some(s) = self.settings.as_mut() {
+            s.cache_bytes = left;
+        }
+        self.set_status(format!("{}: {} MB", t("Cached songs cleared"), megabytes(freed)), false);
+    }
+
+    fn set_language(&mut self, choice: Option<Lang>) {
+        let no_lyrics = t("No lyrics available");
+        i18n::set_choice(choice);
+        // Text kept from before the switch.
+        for line in self.lyrics_lines.iter_mut().filter(|l| l.text == no_lyrics) {
+            line.text = t("No lyrics available").to_owned();
+        }
+        self.lyrics_wrapped.clear();
+        self.lyrics_wrap_w = 0;
+        if !self.status_is_err {
+            self.show_count();
+        }
     }
 
     fn open_login_modal(&mut self) {
@@ -3416,7 +3495,7 @@ fn draw_help(f: &mut ratatui::Frame, area: Rect) {
         row("K / ⚷", t("Sign in / Account"), "q", t("Quit")),
         row("F / ♥", t("Like / Unlike"), "P / R", t("Play / Shuffle all")),
         row("x / C", t("Forget searches"), "PgUp/PgDn", t("Page up / down")),
-        row("t", t("Sleep timer"), "", ""),
+        row("t", t("Sleep timer"), ",", t("Settings")),
         Line::from(""),
         Line::from(Span::styled(t("  Press any key to close"), Style::default().fg(FG_DIM))),
     ])
@@ -3429,6 +3508,61 @@ fn draw_help(f: &mut ratatui::Frame, area: Rect) {
             .title(Span::styled(t(" Keyboard Shortcuts "), Style::default().fg(FG).add_modifier(Modifier::BOLD))),
     );
     f.render_widget(help, popup);
+}
+
+fn megabytes(bytes: u64) -> u64 {
+    bytes.div_ceil(1024 * 1024)
+}
+
+fn draw_settings(f: &mut ratatui::Frame, area: Rect, app: &mut App) {
+    let Some(s) = app.settings.as_ref() else {
+        return;
+    };
+    let pw = 56.min(area.width);
+    let ph = 9.min(area.height);
+    let popup = Rect {
+        x: area.width.saturating_sub(pw) / 2,
+        y: area.height.saturating_sub(ph) / 2,
+        width: pw,
+        height: ph,
+    };
+    f.render_widget(Clear, popup);
+    let inner_w = pw.saturating_sub(2) as usize;
+    let row = |i: usize, text: String| {
+        let (mark, style) = if s.row == i {
+            ("▎", Style::default().fg(FG).bg(SEL_BG).add_modifier(Modifier::BOLD))
+        } else {
+            (" ", Style::default().fg(FG_SOFT))
+        };
+        Line::from(Span::styled(pad_w(&format!("{mark} {text}"), inner_w), style))
+    };
+    let language = match s.choice {
+        None => t("Same as the system"),
+        Some(Lang::En) => "English",
+        Some(Lang::Pt) => "Português",
+    };
+    let note = if i18n::forced() { t("MINTUBE_LANG is set and wins") } else { "" };
+    let close = t(" [Esc] Close ");
+    let lines = vec![
+        Line::from(""),
+        row(0, format!("{}{language}", pad_w(t("Language"), 30))),
+        row(1, format!("{} ({} MB)", t("Clear cached songs"), megabytes(s.cache_bytes))),
+        Line::from(""),
+        Line::from(Span::styled(format!("  {note}"), Style::default().fg(FG_DIM))),
+        Line::from(""),
+        Line::from(vec![Span::raw("  "), Span::styled(close, Style::default().fg(FG_DIM))]),
+    ];
+    let at = |x: u16, line: u16, width: u16| Rect { x: popup.x + x, y: popup.y + 1 + line, width, height: 1 };
+    app.last_settings_btns =
+        [at(1, 1, inner_w as u16), at(1, 2, inner_w as u16), at(3, 6, close.width() as u16)];
+    let card = Paragraph::new(lines).style(Style::default().bg(SIDEBAR_BG)).block(
+        Block::default()
+            .borders(Borders::ALL)
+            .border_type(BorderType::Rounded)
+            .border_style(Style::default().fg(MINT_2))
+            .title(Span::styled(t(" Settings "), Style::default().fg(FG).add_modifier(Modifier::BOLD))),
+    );
+    f.render_widget(card, popup);
 }
 
 fn draw_login_modal(f: &mut ratatui::Frame, area: Rect, app: &mut App) {
@@ -3798,11 +3932,12 @@ pub fn run() -> io::Result<()> {
                     if app.show_login {
                         draw_login_modal(f, area, &mut app);
                     }
+                    draw_settings(f, area, &mut app);
                 })?;
                 app.load_more_if_near_end(visible.len());
 
                 // Emit full-color album art / exact MinTube logo (Kitty lossless RGBA or Sixel).
-                if drew_right && !app.show_help && !app.show_login && term_area.width > 0 && term_area.height > 0 {
+                if drew_right && !app.show_help && !app.show_login && app.settings.is_none() && term_area.width > 0 && term_area.height > 0 {
                     let art = app.last_art_area;
                     let (cell_w, cell_h) = app.cell_px;
                     let (side_px, _, _) =
@@ -3884,7 +4019,7 @@ pub fn run() -> io::Result<()> {
                 }
 
                 // Blit album miniatures (2x1 cells each) beside visible picker rows.
-                if app.last_show_minis && !app.show_help && !app.show_login && !visible.is_empty() && app.last_list_area.height > 0 {
+                if app.last_show_minis && !app.show_help && !app.show_login && app.settings.is_none() && !visible.is_empty() && app.last_list_area.height > 0 {
                     let la = app.last_list_area;
                     let mini_col = la.x + 2;
                     let offset = app.list_state.offset();
@@ -4035,6 +4170,20 @@ pub fn run() -> io::Result<()> {
                             }
                             continue;
                         }
+                        if let Some(row) = app.settings.as_ref().map(|s| s.row) {
+                            match key.code {
+                                KeyCode::Esc | KeyCode::Char('q') | KeyCode::Char(',') => app.close_settings(),
+                                KeyCode::Up | KeyCode::Char('k') | KeyCode::Down | KeyCode::Char('j') => {
+                                    let down = matches!(key.code, KeyCode::Down | KeyCode::Char('j'));
+                                    if let Some(s) = app.settings.as_mut() {
+                                        s.row = usize::from(down);
+                                    }
+                                }
+                                KeyCode::Enter => app.change_setting(row),
+                                _ => {}
+                            }
+                            continue;
+                        }
                         if app.input_mode != InputMode::None {
                             match key.code {
                                 KeyCode::Esc => {
@@ -4103,6 +4252,7 @@ pub fn run() -> io::Result<()> {
                                 app.show_help = true;
                                 app.needs_sixel_clear = !app.kitty_gfx;
                             }
+                            KeyCode::Char(',') => app.open_settings(),
                             KeyCode::Char('1') => app.switch_source(Source::Home),
                             KeyCode::Char('2') => app.switch_source(Source::Playlists),
                             KeyCode::Char('3') => app.switch_source(Source::Fav),
@@ -4230,6 +4380,17 @@ pub fn run() -> io::Result<()> {
                             && me.row < lya.y + lya.height;
                         app.volume_hovered = over_vol;
                         app.auth_hovered = over_auth;
+                        if app.settings.is_some() {
+                            if let MouseEventKind::Down(MouseButton::Left) = me.kind {
+                                let at = (me.column, me.row).into();
+                                match app.last_settings_btns.iter().position(|r| r.contains(at)) {
+                                    Some(2) => app.close_settings(),
+                                    Some(row) => app.change_setting(row),
+                                    None => {}
+                                }
+                            }
+                            continue;
+                        }
                         if app.show_login {
                             if let MouseEventKind::Down(MouseButton::Left) = me.kind {
                                 let hit = |r: Rect| {

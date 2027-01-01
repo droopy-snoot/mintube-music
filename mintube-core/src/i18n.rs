@@ -1,4 +1,6 @@
-use std::sync::OnceLock;
+use std::fs;
+use std::path::PathBuf;
+use std::sync::atomic::{AtomicU8, Ordering};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Lang {
@@ -6,7 +8,8 @@ pub enum Lang {
     Pt,
 }
 
-static LANG: OnceLock<Lang> = OnceLock::new();
+// 0 until first read, then 1 + the `Lang`.
+static LANG: AtomicU8 = AtomicU8::new(0);
 
 pub fn parse_lang_tag(raw: &str) -> Option<Lang> {
     let tag = raw.trim().to_ascii_lowercase();
@@ -23,16 +26,59 @@ pub fn parse_lang_tag(raw: &str) -> Option<Lang> {
 }
 
 pub fn lang() -> Lang {
-    *LANG.get_or_init(|| {
-        for var in ["MINTUBE_LANG", "LC_ALL", "LC_MESSAGES", "LANG"] {
-            if let Ok(val) = std::env::var(var) {
-                if let Some(parsed) = parse_lang_tag(&val) {
-                    return parsed;
-                }
+    match LANG.load(Ordering::Relaxed) {
+        1 => Lang::En,
+        2 => Lang::Pt,
+        _ => apply(choice()),
+    }
+}
+
+fn choice_path() -> PathBuf {
+    crate::innertube::cache_path().with_file_name("language")
+}
+
+/// The language picked in the settings; `None` follows the system.
+pub fn choice() -> Option<Lang> {
+    fs::read_to_string(choice_path()).ok().and_then(|s| parse_lang_tag(&s))
+}
+
+pub fn set_choice(choice: Option<Lang>) {
+    let path = choice_path();
+    match choice {
+        Some(lang) => {
+            if let Some(dir) = path.parent() {
+                let _ = fs::create_dir_all(dir);
             }
+            let _ = fs::write(path, if lang == Lang::Pt { "pt" } else { "en" });
         }
-        Lang::En
-    })
+        None => {
+            let _ = fs::remove_file(path);
+        }
+    }
+    apply(choice);
+}
+
+fn env_var(name: &str) -> Option<String> {
+    std::env::var(name).ok()
+}
+
+/// Whether MINTUBE_LANG is set, which wins over the saved choice.
+pub fn forced() -> bool {
+    env_var("MINTUBE_LANG").is_some_and(|v| parse_lang_tag(&v).is_some())
+}
+
+fn apply(choice: Option<Lang>) -> Lang {
+    let lang = resolve(env_var, choice);
+    LANG.store(1 + lang as u8, Ordering::Relaxed);
+    lang
+}
+
+fn resolve(var: impl Fn(&str) -> Option<String>, choice: Option<Lang>) -> Lang {
+    let read = |name: &str| var(name).and_then(|v| parse_lang_tag(&v));
+    read("MINTUBE_LANG")
+        .or(choice)
+        .or_else(|| ["LC_ALL", "LC_MESSAGES", "LANG"].into_iter().find_map(read))
+        .unwrap_or(Lang::En)
 }
 
 pub fn t_for(lang: Lang, key: &'static str) -> &'static str {
@@ -114,6 +160,13 @@ pub fn t_for(lang: Lang, key: &'static str) -> &'static str {
         "Queue cleared" => "Fila limpa",
         "Sleep timer" => "Timer para dormir",
         "Sleep timer off" => "Timer para dormir desligado",
+        "Settings" => "Configurações",
+        " Settings " => " Configurações ",
+        "Language" => "Idioma",
+        "Same as the system" => "Igual ao sistema",
+        "Clear cached songs" => "Limpar músicas em cache",
+        "Cached songs cleared" => "Cache de músicas limpo",
+        "MINTUBE_LANG is set and wins" => "MINTUBE_LANG está definida e vale mais",
         "Music stops in" => "A música para em",
         "Music stops after this song" => "A música para depois desta",
         "end" => "fim",
@@ -191,5 +244,22 @@ mod tests {
         assert_eq!(t_for(Lang::Pt, "No lyrics available"), "Sem letra para esta música");
         assert_eq!(t_for(Lang::En, "Home"), "Home");
         assert_eq!(t_for(Lang::Pt, "unmapped"), "unmapped");
+    }
+
+    #[test]
+    fn the_saved_language_beats_the_system_but_not_mintube_lang() {
+        let with = |vars: &'static [(&str, &str)], saved: &str| {
+            let var = |name: &str| vars.iter().find(|v| v.0 == name).map(|v| v.1.to_owned());
+            resolve(var, parse_lang_tag(saved))
+        };
+        let system: &[_] = &[("LANG", "pt_BR.UTF-8")];
+        assert_eq!(with(system, "en\n"), Lang::En);
+        assert_eq!(with(system, ""), Lang::Pt);
+        assert_eq!(with(system, "klingon"), Lang::Pt);
+        assert_eq!(with(&[("LC_ALL", "en_US"), ("LANG", "pt_BR")], ""), Lang::En);
+        assert_eq!(with(&[("LANG", "en_US")], "pt"), Lang::Pt);
+        assert_eq!(with(&[("MINTUBE_LANG", "en"), ("LANG", "pt_BR")], "pt"), Lang::En);
+        assert_eq!(with(&[("MINTUBE_LANG", "?")], "pt"), Lang::Pt);
+        assert_eq!(with(&[], ""), Lang::En);
     }
 }

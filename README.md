@@ -151,7 +151,7 @@ Guest search works right away with no account. To unlock **Home, Playlists, Like
 | `?` / `q` | Help / Quit | `F` / Click **`♡`** | Like / unlike the playing song |
 | `P` / Click **Play all** | Play the open list, Liked or Downloads | `R` / Click **Shuffle all** | Shuffle and play it |
 | `x` / `C` | Remove one / all recent searches | `↑` / `↓` + `Enter` / Click | Run a recent search |
-| `t` / Click **`☾`** | Sleep timer: `15`/`30`/`45`/`60` min, end of song, off | | |
+| `t` / Click **`☾`** | Sleep timer: `15`/`30`/`45`/`60` min, end of song, off | `,` | Settings: language, clear cached songs |
 
 ---
 
