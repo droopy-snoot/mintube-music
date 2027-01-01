@@ -26,7 +26,7 @@ Size: **S** an hour or so · **M** a session · **L** several sessions. Order in
 - [ ] **Go to artist / go to album** from the player and the song menu. (S)
 - [ ] **Reorder the queue** by dragging, with menu entries as the accessible alternative. (M)
 - [ ] **Swipe** the mini player and cover for next / previous, and down to close the player. (S)
-- [ ] **Sleep timer**, including "stop at the end of this song". (S)
+- [x] **Sleep timer**, including "stop at the end of this song". (S)
 
 ## Later
 

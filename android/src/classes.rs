@@ -64,6 +64,7 @@ pub const CLASSES: &[Class] = &[
             "android/media/MediaPlayer$OnCompletionListener",
             "android/media/MediaPlayer$OnErrorListener",
             "android/media/AudioManager$OnAudioFocusChangeListener",
+            "android/app/AlarmManager$OnAlarmListener",
         ],
         loads_library: false,
         has_id: true,
@@ -85,6 +86,7 @@ pub const CLASSES: &[Class] = &[
             ("onCompletion", "(Landroid/media/MediaPlayer;)V"),
             ("onError", "(Landroid/media/MediaPlayer;II)Z"),
             ("onAudioFocusChange", "(I)V"),
+            ("onAlarm", "()V"),
         ],
     },
     Class {
