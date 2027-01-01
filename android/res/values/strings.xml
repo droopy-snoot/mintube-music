@@ -29,7 +29,7 @@
     <string name="no_lyrics">No lyrics for this song</string>
     <string name="close">Close</string>
     <string name="position">Position</string>
-    <string name="account">Account</string>
+    <string name="account">Account and settings</string>
     <string name="play_next">Play next</string>
     <string name="add_queue">Add to queue</string>
     <string name="remove_queue">Remove from queue</string>
@@ -56,4 +56,10 @@
     <string name="sleep_left">Turn off (%s min left)</string>
     <string name="sleep_in">Music stops in %s min</string>
     <string name="sleep_after">Music stops after this song</string>
+    <string name="settings">Settings</string>
+    <string name="language">Language</string>
+    <string name="language_phone">Same as the phone</string>
+    <string name="clear_cache">Clear cached songs (%s MB)</string>
+    <string name="cleared">Cached songs removed</string>
+    <string name="profiles">Switch profile</string>
 </resources>

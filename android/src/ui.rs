@@ -14,6 +14,7 @@ use crate::jni::{Env, Global, Obj};
 use crate::player::{system_service, Cmd, Player, Repeat, Sleep, HERO_PX};
 use crate::r::{color, drawable, id, layout, string};
 use crate::session::{self, Health};
+use crate::settings;
 use crate::{art, cancel, context, later, like, post, recent, runnable, text, toast, Ev, Timer};
 
 const VISIBLE: i32 = 0;
@@ -88,8 +89,15 @@ mod menu {
     pub const FORGET: i32 = 7;
     pub const SLEEP_OFF: i32 = 8;
     pub const SLEEP_SONG: i32 = 9;
-    /// Plus the number of minutes, below [`PROFILE`].
+    /// Plus the number of minutes, below [`PROFILES`].
     pub const SLEEP: i32 = 10;
+    pub const PROFILES: i32 = 80;
+    pub const SIGN_IN: i32 = 81;
+    pub const SETTINGS: i32 = 82;
+    pub const LANGUAGE: i32 = 83;
+    pub const CLEAR: i32 = 84;
+    /// The phone's language, followed by those of the app.
+    pub const LANGUAGES: i32 = 90;
     /// Profiles are numbered from here.
     pub const PROFILE: i32 = 100;
 }
@@ -477,6 +485,7 @@ impl Ui {
     }
 
     fn create(&mut self, env: Env, act: Global, p: &mut Player) {
+        settings::dress(env, act.obj());
         call!(env, &act, "android/app/Activity.setContentView(I)V", layout::MAIN);
         call!(env, &act, "android/app/Activity.setVolumeControlStream(I)V", 3);
         self.act = Some(act);
@@ -1033,11 +1042,6 @@ impl Ui {
                     self.open_web(env);
                 }
             }
-            id::ACCOUNT if self.expired || innertube::load_cookie_header().is_none() => self.open_web(env),
-            id::ACCOUNT if self.profiles.is_empty() => {
-                toast(env, &text(env, string::LOADING));
-                load_profiles();
-            }
             id::ACCOUNT => self.account_menu(env),
             id::MINI => {
                 self.set_now(env, true);
@@ -1118,8 +1122,9 @@ impl Ui {
         call!(env, m, "android/widget/PopupMenu.show()V");
     }
 
-    /// Profiles of the signed-in account, the active one ticked, then sign out.
+    /// Profiles of the signed-in account, the active one ticked, then sign in or out and settings.
     fn account_menu(&self, env: Env) {
+        let signed_in = innertube::load_cookie_header().is_some();
         let active = auth::load_selected_profile();
         let mut items: Vec<(i32, String)> = Vec::new();
         for (i, p) in self.profiles.iter().enumerate() {
@@ -1131,8 +1136,49 @@ impl Ui {
             }
             items.push((menu::PROFILE + i as i32, label));
         }
-        items.push((menu::SIGN_OUT, text(env, string::SIGN_OUT)));
+        if signed_in && !self.expired && self.profiles.is_empty() {
+            items.push((menu::PROFILES, text(env, string::PROFILES)));
+        }
+        if !signed_in || self.expired {
+            items.push((menu::SIGN_IN, text(env, string::SIGN_IN)));
+        }
+        if signed_in {
+            items.push((menu::SIGN_OUT, text(env, string::SIGN_OUT)));
+        }
+        items.push((menu::SETTINGS, text(env, string::SETTINGS)));
         self.popup_text(env, self.view(env, id::ACCOUNT), &items);
+    }
+
+    fn settings_menu(&self, env: Env, p: &Player) {
+        let mut items = vec![(menu::LANGUAGE, text(env, string::LANGUAGE))];
+        let mb = settings::cached(&p.loaded()) / 1_000_000;
+        if mb > 0 {
+            items.push((menu::CLEAR, text(env, string::CLEAR_CACHE).replace("%s", &mb.to_string())));
+        }
+        self.popup_text(env, self.view(env, id::ACCOUNT), &items);
+    }
+
+    fn language_menu(&self, env: Env) {
+        let chosen = settings::language();
+        let phone = text(env, string::LANGUAGE_PHONE);
+        let items: Vec<_> = std::iter::once(("", phone.as_str()))
+            .chain(settings::LANGUAGES)
+            .zip(menu::LANGUAGES..)
+            .map(|((tag, name), id)| (id, if tag == chosen { format!("✓  {name}") } else { name.to_owned() }))
+            .collect();
+        self.popup_text(env, self.view(env, id::ACCOUNT), &items);
+    }
+
+    fn set_language(&self, env: Env, i: usize, p: &mut Player) {
+        let tag = i.checked_sub(1).map_or("", |i| settings::LANGUAGES[i].0);
+        if tag == settings::language() {
+            return;
+        }
+        settings::set_language(env, tag);
+        p.dirty = true; // For the notification.
+        if let Some(act) = &self.act {
+            call!(env, act, "android/app/Activity.recreate()V");
+        }
     }
 
     fn sleep_menu(&self, env: Env, p: &Player) {
@@ -1252,6 +1298,21 @@ impl Ui {
             }
             toast(env, &profile.name);
             return self.identity_changed(env);
+        }
+        match item {
+            menu::PROFILES => {
+                toast(env, &text(env, string::LOADING));
+                return load_profiles();
+            }
+            menu::SIGN_IN => return self.open_web(env),
+            menu::SETTINGS => return self.settings_menu(env, p),
+            menu::LANGUAGE => return self.language_menu(env),
+            menu::CLEAR => {
+                settings::clear_cached(&p.loaded());
+                return toast(env, &text(env, string::CLEARED));
+            }
+            menu::LANGUAGES.. => return self.set_language(env, (item - menu::LANGUAGES) as usize, p),
+            _ => {}
         }
         if item >= menu::SLEEP_OFF {
             let msg = match item {

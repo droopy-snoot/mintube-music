@@ -299,6 +299,11 @@ impl Player {
         self.dirty = true;
     }
 
+    /// Songs loaded now, whose files are needed.
+    pub fn loaded(&self) -> Vec<String> {
+        [&self.cur, &self.next].into_iter().flatten().map(|d| d.fetch.id.clone()).collect()
+    }
+
     // ---- Queue ----
 
     pub fn play_list(&mut self, env: Env, tracks: Vec<Track>, at: usize) {
