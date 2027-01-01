@@ -49,4 +49,10 @@
     <string name="recent">Buscas recentes</string>
     <string name="clear">Limpar</string>
     <string name="forget">Remover</string>
+    <string name="sleep">Timer de sono</string>
+    <string name="sleep_song">No fim desta música</string>
+    <string name="sleep_off">Desligar</string>
+    <string name="sleep_left">Desligar (faltam %s min)</string>
+    <string name="sleep_in">A música para em %s min</string>
+    <string name="sleep_after">A música para depois desta</string>
 </resources>
