@@ -28,6 +28,7 @@ mod r {
     include!(env!("MINTUBE_R", "build with: cargo run --manifest-path android/apk/Cargo.toml"));
 }
 mod session;
+mod settings;
 mod ui;
 
 use std::cell::{Cell, RefCell};
@@ -39,6 +40,7 @@ use fetch::{lock, Fetch};
 use innertube::{ListRow, LyricsData, Track};
 use jni::{Env, Global, Obj};
 use player::{Cmd, Player};
+use settings::text;
 
 pub enum Ev {
     Create(Global),
@@ -177,10 +179,6 @@ pub fn runnable(t: Timer) -> &'static Global {
     &SYS.get().unwrap().timers[t as usize - 1]
 }
 
-pub fn text(env: Env, id: i32) -> String {
-    env.string(call!(env, context(), "android/content/Context.getString(I)Ljava/lang/String;", id).obj())
-}
-
 pub fn toast(env: Env, msg: &str) {
     let t = call_static!(
         env,
@@ -267,6 +265,7 @@ fn init(env: Env, component: Obj) {
         drain: env.global(env.own("On", 0)),
         timers: TIMERS.map(|t| env.global(env.own("On", t as i32))),
     });
+    settings::load(env);
     std::thread::spawn(fetch::tidy);
 }
 
