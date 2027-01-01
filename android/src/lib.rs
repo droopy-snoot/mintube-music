@@ -102,8 +102,11 @@ pub enum Timer {
     Suggest = 4,
     /// Typing stopped: run the full search.
     Settle = 5,
+    /// The sleep timer ran out.
+    Sleep = 6,
 }
-const TIMERS: [Timer; 5] = [Timer::Tick, Timer::Idle, Timer::Closed, Timer::Suggest, Timer::Settle];
+const TIMERS: [Timer; 6] =
+    [Timer::Tick, Timer::Idle, Timer::Closed, Timer::Suggest, Timer::Settle, Timer::Sleep];
 
 struct Sys {
     context: Global,
@@ -218,6 +221,7 @@ impl App {
             Ev::ServiceGone => p.on_service_gone(env),
             Ev::TaskRemoved => p.on_task_removed(env),
             Ev::Timer(Timer::Idle) => p.shut_down(env),
+            Ev::Timer(Timer::Sleep) => p.on_sleep(env),
             Ev::LikeKnown(profile, id, result) => {
                 p.dirty |= result.is_ok();
                 like::known(profile, id, result);
@@ -306,6 +310,7 @@ fn native(class: &str, method: &str) -> *mut c_void {
         ("On", "onCompletion") => on_completion as *mut c_void,
         ("On", "onError") => on_error as *mut c_void,
         ("On", "onAudioFocusChange") => on_focus as *mut c_void,
+        ("On", "onAlarm") => on_alarm as *mut c_void,
         ("Rows", "getCount") => rows_count as *mut c_void,
         ("Rows", "getItem") => rows_item as *mut c_void,
         ("Rows", "getItemId") => rows_item_id as *mut c_void,
@@ -451,6 +456,9 @@ extern "system" fn on_error(e: Raw, this: Obj, _: Obj, what: i32, extra: i32) ->
 }
 extern "system" fn on_focus(_: Raw, _: Obj, change: i32) {
     emit(Ev::Focus(change));
+}
+extern "system" fn on_alarm(_: Raw, _: Obj) {
+    emit(Ev::Timer(Timer::Sleep));
 }
 
 extern "system" fn rows_count(e: Raw, this: Obj) -> i32 {

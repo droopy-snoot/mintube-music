@@ -11,7 +11,7 @@ use crate::auth::{self, AccountProfile, SelectedProfile};
 use crate::fetch::{self, lock};
 use crate::innertube::{self, BrowsePage, ListRow, LyricsData, Track, CLIENTS};
 use crate::jni::{Env, Global, Obj};
-use crate::player::{system_service, Cmd, Player, Repeat, HERO_PX};
+use crate::player::{system_service, Cmd, Player, Repeat, Sleep, HERO_PX};
 use crate::r::{color, drawable, id, layout, string};
 use crate::session::{self, Health};
 use crate::{art, cancel, context, later, like, post, recent, runnable, text, toast, Ev, Timer};
@@ -86,6 +86,10 @@ mod menu {
     pub const REMOVE: i32 = 5;
     pub const SIGN_OUT: i32 = 6;
     pub const FORGET: i32 = 7;
+    pub const SLEEP_OFF: i32 = 8;
+    pub const SLEEP_SONG: i32 = 9;
+    /// Plus the number of minutes, below [`PROFILE`].
+    pub const SLEEP: i32 = 10;
     /// Profiles are numbered from here.
     pub const PROFILE: i32 = 100;
 }
@@ -478,7 +482,7 @@ impl Ui {
         self.act = Some(act);
         let on = env.own("On", 0);
         let buttons = [
-            id::ACCOUNT, id::STATUS, id::MINI, id::MINI_PLAY, id::MINI_NEXT, id::NOW_CLOSE, id::NOW_LIKE, id::NOW_SAVE,
+            id::ACCOUNT, id::STATUS, id::MINI, id::MINI_PLAY, id::MINI_NEXT, id::NOW_CLOSE, id::NOW_SLEEP, id::NOW_LIKE, id::NOW_SAVE,
             id::NOW_LYRICS, id::NOW_QUEUE, id::NOW_ART, id::HEAD_SHUFFLE, id::HEAD_PLAY, id::HEAD_CLEAR,
             id::SEARCH,
             id::SHUFFLE, id::PREV, id::PLAY, id::NEXT, id::REPEAT,
@@ -1065,6 +1069,7 @@ impl Ui {
                 }
             }
             id::REPEAT => p.cycle_repeat(env),
+            id::NOW_SLEEP => self.sleep_menu(env, p),
             id::NOW_LYRICS => self.toggle_panel(env, Panel::Lyrics, p),
             id::NOW_QUEUE => self.toggle_panel(env, Panel::Queue, p),
             id::NOW_LIKE if self.expired || innertube::load_cookie_header().is_none() => self.open_web(env),
@@ -1128,6 +1133,20 @@ impl Ui {
         }
         items.push((menu::SIGN_OUT, text(env, string::SIGN_OUT)));
         self.popup_text(env, self.view(env, id::ACCOUNT), &items);
+    }
+
+    fn sleep_menu(&self, env: Env, p: &Player) {
+        let mut items = Vec::new();
+        if p.sleeping().is_some() {
+            let off = match p.sleep_minutes(env) {
+                Some(n) => text(env, string::SLEEP_LEFT).replace("%s", &n.to_string()),
+                None => text(env, string::SLEEP_OFF),
+            };
+            items.push((menu::SLEEP_OFF, off));
+        }
+        items.push((menu::SLEEP_SONG, text(env, string::SLEEP_SONG)));
+        items.extend([15, 30, 45, 60].map(|n| (menu::SLEEP + n, format!("{n} min"))));
+        self.popup_text(env, self.view(env, id::NOW_SLEEP), &items);
     }
 
     fn profiles_arrived(&mut self, env: Env, result: Result<Vec<AccountProfile>, String>) {
@@ -1233,6 +1252,24 @@ impl Ui {
             }
             toast(env, &profile.name);
             return self.identity_changed(env);
+        }
+        if item >= menu::SLEEP_OFF {
+            let msg = match item {
+                menu::SLEEP_OFF => {
+                    p.set_sleep(env, None);
+                    return;
+                }
+                menu::SLEEP_SONG => {
+                    p.set_sleep(env, Some(Sleep::SongEnd));
+                    text(env, string::SLEEP_AFTER)
+                }
+                _ => {
+                    let minutes = item - menu::SLEEP;
+                    p.sleep_in(env, minutes as i64);
+                    text(env, string::SLEEP_IN).replace("%s", &minutes.to_string())
+                }
+            };
+            return toast(env, &msg);
         }
         if item == menu::FORGET {
             let Some(q) = self.forget.take() else { return };
@@ -1427,6 +1464,7 @@ impl Ui {
         let one = p.repeat == Repeat::One;
         set_icon(env, repeat, if one { drawable::IC_REPEAT_ONE } else { drawable::IC_REPEAT }, string::REPEAT);
         lit(env, repeat, p.repeat != Repeat::Off);
+        lit(env, self.view(env, id::NOW_SLEEP), p.sleeping().is_some());
         if self.now_open && self.visible && innertube::load_cookie_header().is_some() {
             like::ask(&t.id);
         }
