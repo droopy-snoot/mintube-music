@@ -295,6 +295,11 @@ impl AudioEngine {
         (cancel, shared)
     }
 
+    /// Drops the current song, leaving nothing to play.
+    pub fn clear(&mut self) {
+        self.reset_shared();
+    }
+
     pub fn play(&mut self, stream: CachedUrl, resolve_ms: u128) {
         self.play_inner(None, stream, resolve_ms);
     }
@@ -330,6 +335,10 @@ impl AudioEngine {
     pub fn toggle_pause(&self) {
         let prev = self.shared.paused.load(Ordering::Relaxed);
         self.shared.paused.store(!prev, Ordering::Relaxed);
+    }
+
+    pub fn pause(&self) {
+        self.shared.paused.store(true, Ordering::Relaxed);
     }
 
     pub fn toggle_mute(&mut self) {
@@ -1282,14 +1291,35 @@ fn run_hls_playback(
         }
     }
 
+    drain_tail(&pcm, &shared, &cancel, cpal_stream.as_ref(), stream_paused);
+    Ok(())
+}
+
+/// Waits for the buffered end of a song to be heard. A pause holds it, so the song does not end.
+fn drain_tail(
+    pcm: &(Mutex<VecDeque<f32>>, Condvar),
+    shared: &AudioShared,
+    cancel: &AtomicBool,
+    stream: Option<&cpal::Stream>,
+    mut stream_paused: bool,
+) {
     while !cancel.load(Ordering::Relaxed) {
-        let len = pcm.0.lock().unwrap_or_else(|e| e.into_inner()).len();
-        if len == 0 {
+        let paused = shared.paused.load(Ordering::Relaxed);
+        if paused != stream_paused {
+            stream_paused = paused;
+            if let Some(s) = stream {
+                if paused {
+                    let _ = s.pause();
+                } else {
+                    let _ = s.play();
+                }
+            }
+        }
+        if !paused && pcm.0.lock().unwrap_or_else(|e| e.into_inner()).is_empty() {
             break;
         }
         thread::sleep(Duration::from_millis(40));
     }
-    Ok(())
 }
 
 fn run_local_playback(
@@ -1514,13 +1544,7 @@ fn decode_and_play(
     }
 
     // Drain tail samples before finishing.
-    while !cancel.load(Ordering::Relaxed) {
-        let len = pcm.0.lock().unwrap_or_else(|e| e.into_inner()).len();
-        if len == 0 {
-            break;
-        }
-        thread::sleep(Duration::from_millis(40));
-    }
+    drain_tail(&pcm, &shared, &cancel, cpal_stream.as_ref(), stream_paused);
     Ok(())
 }
 
